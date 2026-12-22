@@ -229,4 +229,229 @@ describe Arrow::RowEncoder do
       cols.each(&.release)
     end
   end
+
+  it "validates row_count, column lengths, and selection bounds in encode, encode_sortable, and decode" do
+    with_checked_pool do |pool|
+      col = Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool)
+      cols = [col] of Arrow::ColumnArray
+
+      expect_raises(ArgumentError) { Arrow::RowEncoder.encode(cols, -1, pool) }
+      expect_raises(ArgumentError) { Arrow::RowEncoder.encode(cols, 4, pool) }
+      expect_raises(ArgumentError) { Arrow::RowEncoder.encode_sortable(cols, -1, pool: pool) }
+      expect_raises(ArgumentError) { Arrow::RowEncoder.encode_sortable(cols, 4, pool: pool) }
+
+      empty_enc = Arrow::RowEncoder.encode(cols, 0, pool)
+      empty_enc.row_count.should eq(0)
+      empty_enc.data.byte_length.should eq(0_i64)
+      empty_enc.offsets_ptr[0].should eq(0_u64)
+
+      expect_raises(ArgumentError) do
+        Arrow::RowEncoder.decode(empty_enc.data.data_ptr, empty_enc.offsets_ptr, -1, [Arrow::DataType.int64], pool)
+      end
+
+      off32 = Arrow::AlignedBuffer.allocate(sizeof(UInt32).to_i64, pool: pool, zero: true)
+      expect_raises(ArgumentError) do
+        Arrow::RowEncoder.decode(empty_enc.data.data_ptr, off32.as_ptr(UInt32), -1, [Arrow::DataType.int64], pool)
+      end
+      off32.release
+
+      empty_dec = Arrow::RowEncoder.decode(empty_enc.data.data_ptr, empty_enc.offsets_ptr, 0, [Arrow::DataType.int64], pool)
+      empty_dec.size.should eq(1)
+      empty_dec[0].length.should eq(0)
+      empty_dec.each(&.release)
+      empty_enc.release
+
+      empty_sort = Arrow::RowEncoder.encode_sortable(cols, 0, pool: pool)
+      empty_sort.row_count.should eq(0)
+      empty_sort.data.byte_length.should eq(0_i64)
+      empty_sort.release
+
+      sel_bad = Arrow::SelectionVector.from_indices([0_u32, 3_u32], pool: pool)
+      expect_raises(ArgumentError) { Arrow::RowEncoder.encode(cols, 3, pool, selection: sel_bad) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { Arrow::RowEncoder.encode(cols, 2, pool, selection: sel_bad) }
+      expect_raises(ArgumentError) { Arrow::RowEncoder.encode_sortable(cols, 3, pool: pool, selection: sel_bad) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { Arrow::RowEncoder.encode_sortable(cols, 2, pool: pool, selection: sel_bad) }
+      sel_bad.release
+
+      col.release
+    end
+  end
+
+  it "roundtrips DictionaryArray (Utf8View, BinaryView, Int64) including value-level nulls" do
+    with_checked_pool do |pool|
+      # 1. Standard Utf8View dictionary with repeated inline & out-of-line strings + key-level nulls
+      raw_u = Arrow::Utf8ViewArray.from_nullable(
+        ["east", nil, "very-long-region-name-west", "east", "very-long-region-name-west", nil],
+        pool: pool
+      )
+      dict_u = Arrow::DictionaryArray.encode(raw_u, pool: pool)
+      raw_u.release
+
+      # 2. Dictionary with value-level null inside dictionary values
+      val_with_null = Arrow::Utf8ViewArray.from_nullable(["alpha", nil, "long-dictionary-entry"], pool: pool)
+      k_with_null = Arrow::Int32Array.from_nullable([0_i32, 1_i32, 2_i32, nil, 0_i32, 2_i32], pool: pool)
+      dict_val_null = Arrow::DictionaryArray.new(k_with_null, val_with_null)
+
+      # 3. Dictionary with Int64 values
+      int_dict_vals = Arrow::Int64Array.from_values([100_i64, 200_i64], pool: pool)
+      int_dict_keys = Arrow::Int32Array.from_nullable([1_i32, 0_i32, nil, 1_i32, 0_i32, 1_i32], pool: pool)
+      dict_i64 = Arrow::DictionaryArray.new(int_dict_keys, int_dict_vals)
+
+      # 4. Dictionary with BinaryView values
+      bin_dict_vals = Arrow::BinaryViewArray.from_values([Bytes[1, 2], Bytes[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]], pool: pool)
+      bin_dict_keys = Arrow::Int32Array.from_nullable([0_i32, 1_i32, 0_i32, nil, 1_i32, 0_i32], pool: pool)
+      dict_bin = Arrow::DictionaryArray.new(bin_dict_keys, bin_dict_vals)
+
+      cols = [dict_u, dict_val_null, dict_i64, dict_bin] of Arrow::ColumnArray
+      enc = Arrow::RowEncoder.encode(cols, 6, pool)
+      dec = Arrow::RowEncoder.decode(enc.data.data_ptr, enc.offsets_ptr, 6, cols.map(&.data_type), pool)
+
+      du = dec[0].as(Arrow::DictionaryArray)
+      du.data_type.should eq(dict_u.data_type)
+      du.dictionary_size.should eq(2)
+      (0...6).map { |i| du.value_string_at?(i) }.should eq(
+        ["east", nil, "very-long-region-name-west", "east", "very-long-region-name-west", nil]
+      )
+
+      dvn = dec[1].as(Arrow::DictionaryArray)
+      (0...6).map { |i| dvn.value_string_at?(i) }.should eq(
+        ["alpha", nil, "long-dictionary-entry", nil, "alpha", "long-dictionary-entry"]
+      )
+
+      di = dec[2].as(Arrow::DictionaryArray)
+      di_vals = di.values.as(Arrow::Int64Array)
+      (0...6).map { |i| di.null?(i) ? nil : di_vals[di.key_at(i)] }.should eq(
+        [200_i64, 100_i64, nil, 200_i64, 100_i64, 200_i64]
+      )
+
+      db = dec[3].as(Arrow::DictionaryArray)
+      db.dictionary_size.should eq(2)
+      db_vals = db.values.as(Arrow::BinaryViewArray)
+      (0...6).map { |i| db.null?(i) ? nil : db_vals[db.key_at(i)] }.should eq([
+        Bytes[1, 2],
+        Bytes[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        Bytes[1, 2],
+        nil,
+        Bytes[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        Bytes[1, 2],
+      ])
+
+      # Sortable encoding on DictionaryArray with value-level null
+      enc_sort = Arrow::RowEncoder.encode_sortable([dict_val_null] of Arrow::ColumnArray, 6, pool: pool)
+      order = (0...6).to_a.sort { |a, b| Arrow::RowEncoder.compare_sortable_bytes(enc_sort.row_bytes(a), enc_sort.row_bytes(b)) }
+      order.map { |r| dict_val_null.value_string_at?(r) }.should eq(
+        ["alpha", "alpha", "long-dictionary-entry", "long-dictionary-entry", nil, nil]
+      )
+      enc_sort.release
+
+      # Single-column decode preserves caller's offsets buffer untouched
+      enc_single = Arrow::RowEncoder.encode([dict_u] of Arrow::ColumnArray, 6, pool)
+      orig_offsets = (0..6).map { |i| enc_single.offsets_ptr[i] }
+      dec_single = Arrow::RowEncoder.decode(enc_single.data.data_ptr, enc_single.offsets_ptr, 6, [dict_u.data_type], pool)
+      (0..6).map { |i| enc_single.offsets_ptr[i] }.should eq(orig_offsets)
+      ds = dec_single[0].as(Arrow::DictionaryArray)
+      (0...6).map { |i| ds.value_string_at?(i) }.should eq(
+        ["east", nil, "very-long-region-name-west", "east", "very-long-region-name-west", nil]
+      )
+      dec_single.each(&.release)
+      enc_single.release
+
+      dec.each(&.release)
+      enc.release
+      cols.each(&.release)
+    end
+  end
+
+  it "supports SelectionVector in encode and encode_sortable" do
+    with_checked_pool do |pool|
+      i64 = Arrow::Int64Array.from_nullable([10_i64, nil, 30_i64, 40_i64, 50_i64], pool: pool)
+      strs = Arrow::Utf8ViewArray.from_nullable(["zero", "one", "two-long-string-entry", nil, "four"], pool: pool)
+      bools = Arrow::BooleanArray.from_nullable([true, false, true, false, nil], pool: pool)
+      cols = [i64, strs, bools] of Arrow::ColumnArray
+
+      sel = Arrow::SelectionVector.from_indices([4_u32, 2_u32, 1_u32, 0_u32], pool: pool)
+      enc = Arrow::RowEncoder.encode(cols, sel.length, pool, selection: sel)
+      dec = Arrow::RowEncoder.decode(enc.data.data_ptr, enc.offsets_ptr, sel.length, cols.map(&.data_type), pool)
+
+      dec[0].as(Arrow::Int64Array).to_a.should eq([50_i64, 30_i64, nil, 10_i64])
+      dec[1].as(Arrow::Utf8ViewArray).to_a.should eq(["four", "two-long-string-entry", "one", "zero"])
+      dec[2].as(Arrow::BooleanArray).to_a.should eq([nil, true, false, true])
+
+      enc_s = Arrow::RowEncoder.encode_sortable([i64, strs] of Arrow::ColumnArray, sel.length, descending: [false, true], nulls_first: [true, false], pool: pool, selection: sel)
+      order = (0...sel.length).to_a.sort { |a, b| Arrow::RowEncoder.compare_sortable_bytes(enc_s.row_bytes(a), enc_s.row_bytes(b)) }
+      order.map { |r| i64[sel[r].to_i32] }.should eq([nil, 10_i64, 30_i64, 50_i64])
+
+      enc_s.release
+      dec.each(&.release)
+      enc.release
+      sel.release
+      cols.each(&.release)
+    end
+  end
+
+  it "hashes unaligned short and long UTF-8 keys cleanly via hash_utf8_key" do
+    with_checked_pool do |pool|
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 25].each do |len|
+        str = String.build(len) { |io| len.times { |i| io << ('a'.ord + (i % 26)).chr } }
+        col = Arrow::Utf8ViewArray.from_values([str], pool: pool)
+        enc = Arrow::RowEncoder.encode([col] of Arrow::ColumnArray, 1, pool)
+        expected = Arrow::RowEncoder.hash_bytes(enc.row_ptr(0), enc.row_len(0))
+
+        padded = Arrow::AlignedBuffer.allocate(len + 16, pool: pool, zero: true)
+        (1..7).each do |misalign|
+          if len > 0
+            (padded.data_ptr + misalign).copy_from(str.to_unsafe, len)
+          end
+          Arrow::RowEncoder.hash_utf8_key(padded.data_ptr + misalign, len).should eq(expected)
+        end
+
+        padded.release
+        enc.release
+        col.release
+      end
+    end
+  end
+
+  it "releases partial allocations on MemoryLimitError during encode, encode_sortable, and dictionary decode" do
+    with_checked_pool do |src_pool|
+      c_i64 = Arrow::Int64Array.from_nullable([1_i64, nil, 3_i64, 4_i64, 5_i64, 6_i64, 7_i64, 8_i64], pool: src_pool)
+      raw_s = Arrow::Utf8ViewArray.from_nullable(["a", "b", "c", nil, "long-out-of-line-string-payload", "a", "b", "h"], pool: src_pool)
+      c_dict = Arrow::DictionaryArray.encode(raw_s, pool: src_pool)
+      raw_s.release
+      cols = [c_i64, c_dict] of Arrow::ColumnArray
+      dts = cols.map(&.data_type)
+      encoded = Arrow::RowEncoder.encode(cols, 8, src_pool)
+
+      [64_i64, 128_i64, 192_i64, 256_i64, 384_i64].each do |lim|
+        with_checked_pool(limit_bytes: lim) do |p|
+          begin
+            e = Arrow::RowEncoder.encode(cols, 8, p)
+            e.release
+          rescue Arrow::MemoryLimitError
+            p.used_bytes.should eq(0_i64)
+            p.live_allocations.should eq(0_i64)
+          end
+
+          begin
+            es = Arrow::RowEncoder.encode_sortable(cols, 8, pool: p)
+            es.release
+          rescue Arrow::MemoryLimitError
+            p.used_bytes.should eq(0_i64)
+            p.live_allocations.should eq(0_i64)
+          end
+
+          begin
+            d = Arrow::RowEncoder.decode(encoded.data.data_ptr, encoded.offsets_ptr, 8, dts, p)
+            d.each(&.release)
+          rescue Arrow::MemoryLimitError
+            p.used_bytes.should eq(0_i64)
+            p.live_allocations.should eq(0_i64)
+          end
+        end
+      end
+
+      encoded.release
+      cols.each(&.release)
+    end
+  end
 end
