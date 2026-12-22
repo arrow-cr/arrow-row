@@ -1,0 +1,17 @@
+name: arrow-row
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Canonical and order-preserving memcmp-sortable multi-column row encoding
+  (`Arrow::RowEncoder`, `Arrow::EncodedRows`) for Crystal.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT
