@@ -454,4 +454,46 @@ describe Arrow::RowEncoder do
       cols.each(&.release)
     end
   end
+
+  it "sorts multi-column EncodedRows via sort_indices (radix + full tie-break + nulls + zero leaks)" do
+    with_checked_pool do |pool|
+      n = 512
+      i64 = Arrow::Int64Array.from_nullable(Array(Int64?).new(n) { |i| i % 17 == 0 ? nil : ((i * 97) % 40 - 20).to_i64 }, pool: pool)
+      f64 = Arrow::Float64Array.from_nullable(Array(Float64?).new(n) { |i| i % 23 == 0 ? nil : (((i * 53) % 100).to_f64 * 0.25 - 12.5) }, pool: pool)
+      strs = Arrow::Utf8ViewArray.from_nullable(
+        Array(String?).new(n) { |i| i % 19 == 0 ? nil : (i.even? ? "s#{i % 30}" : "long-sort-key-payload-#{(i * 13) % 50}") },
+        pool: pool
+      )
+      cols = [i64, f64, strs] of Arrow::ColumnArray
+      enc = Arrow::RowEncoder.encode_sortable(cols, n, descending: [false, true, false], nulls_first: [true, false, false], pool: pool)
+
+      sel = enc.sort_indices(pool)
+      sel.length.should eq(n)
+      # Verify sorted order is monotonically non-decreasing under compare_sortable_bytes
+      (0...(n - 1)).each do |k|
+        a = sel.indices_ptr[k].to_i32
+        b = sel.indices_ptr[k + 1].to_i32
+        Arrow::RowEncoder.compare_sortable_bytes(enc.row_bytes(a), enc.row_bytes(b)).should be <= 0
+      end
+      # Verify permutation contains every index 0...n exactly once
+      sel.to_a.sort.should eq((0...n).map(&.to_u32).to_a)
+      sel.release
+
+      # MemoryLimitError zero-leak check during sort_indices
+      [512_i64, 2048_i64, 4096_i64].each do |lim|
+        with_checked_pool(limit_bytes: lim) do |p|
+          begin
+            s = enc.sort_indices(p)
+            s.release
+          rescue Arrow::MemoryLimitError
+            p.used_bytes.should eq(0_i64)
+            p.live_allocations.should eq(0_i64)
+          end
+        end
+      end
+
+      enc.release
+      cols.each(&.release)
+    end
+  end
 end
