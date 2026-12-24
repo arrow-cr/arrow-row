@@ -1,44 +1,64 @@
 require "arrow-array"
 
 module Arrow
-  # Encodes multi-column keys into compact, canonical, off-GC byte slices for
-  # O(n) hashing and equality comparisons in hash aggregation and hash join
-  # operators.
+  # Off-GC arena holding row-encoded byte slices produced by `Arrow::RowEncoder.encode`
+  # or `Arrow::RowEncoder.encode_sortable`.
   #
-  # Canonicalization rules:
+  # Canonicalization rules (for `RowEncoder.encode`):
   # - Every column writes a 1-byte null tag (`0x00` = null, `0x01` = non-null).
   # - Floats canonicalize `-0.0 -> +0.0` and collapse all NaNs to one quiet NaN
-  #   bit pattern so key equality matches SQL/Polars semantics.
+  #   bit pattern so key equality matches SQL semantics.
   # - Strings (`Utf8ViewArray`) write a 4-byte `UInt32` length prefix + raw bytes.
-  # - Encoded keys can be decoded directly back into `ColumnArray`s via `#decode`.
+  # - Encoded keys can be decoded directly back into `ColumnArray`s via `RowEncoder.decode`.
+  #
+  # Call `#release` when finished to recycle the backing `data` and `offsets` buffers.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # col = Arrow::Int64Array.from_values([30_i64, 10_i64, 20_i64], pool: pool)
+  # rows = Arrow::RowEncoder.encode_sortable([col] of Arrow::ColumnArray, 3, pool: pool)
+  # order = rows.sort_indices(pool: pool)
+  # order.to_a # => [1_u32, 2_u32, 0_u32]
+  # order.release
+  # rows.release
+  # col.release
+  # ```
   struct EncodedRows
+    # Contiguous off-GC byte arena storing all encoded row payloads.
     getter data : AlignedBuffer
+    # `UInt64[row_count + 1]` byte offset table indexing into `#data`.
     getter offsets : AlignedBuffer # UInt64[row_count + 1]
+    # Number of encoded rows in this arena.
     getter row_count : Int32
 
     def initialize(@data : AlignedBuffer, @offsets : AlignedBuffer, @row_count : Int32)
     end
 
+    # Raw pointer to the `UInt64[row_count + 1]` offset table.
     @[AlwaysInline]
     def offsets_ptr : Pointer(UInt64)
       @offsets.as_ptr(UInt64)
     end
 
+    # Raw pointer to the first encoded byte of `row`.
     @[AlwaysInline]
     def row_ptr(row : Int32) : Pointer(UInt8)
       @data.data_ptr + offsets_ptr[row]
     end
 
+    # Byte length of encoded row `row`.
     @[AlwaysInline]
     def row_len(row : Int32) : Int32
       (offsets_ptr[row + 1] - offsets_ptr[row]).to_i32
     end
 
+    # Zero-copy `Bytes` slice for encoded row `row` (valid while `self` is live).
     @[AlwaysInline]
     def row_bytes(row : Int32) : Bytes
       Bytes.new(row_ptr(row), row_len(row))
     end
 
+    # Releases the backing `data` and `offsets` buffers back to their `MemoryPool`.
     def release : Nil
       @data.release
       @offsets.release
@@ -200,12 +220,29 @@ module Arrow
     end
   end
 
+  # Multi-column canonical hash-key and order-preserving `memcmp`-sortable
+  # row encoder/decoder operating on off-GC `Arrow::ColumnArray`s.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # col = Arrow::Utf8ViewArray.from_values(["b", "a", "c"], pool: pool)
+  # rows = Arrow::RowEncoder.encode([col] of Arrow::ColumnArray, 3, pool: pool)
+  # decoded = Arrow::RowEncoder.decode(rows.data.data_ptr, rows.offsets_ptr, 3, [Arrow::DataType.utf8_view], pool: pool)
+  # decoded[0].as(Arrow::Utf8ViewArray).to_a # => ["b", "a", "c"]
+  # decoded.each(&.release)
+  # rows.release
+  # col.release
+  # ```
   module RowEncoder
     extend self
 
-    CANONICAL_F32_NAN_BITS =           0x7FC0_0000_u32
+    # Canonical quiet NaN bit pattern used for `Float32` key normalization.
+    CANONICAL_F32_NAN_BITS = 0x7FC0_0000_u32
+    # Canonical quiet NaN bit pattern used for `Float64` key normalization.
     CANONICAL_F64_NAN_BITS = 0x7FF8_0000_0000_0000_u64
 
+    # Returns the canonical `UInt32` representation of `v`, normalizing `-0.0` to `+0.0`
+    # and collapsing all NaN payloads to `CANONICAL_F32_NAN_BITS`.
     @[AlwaysInline]
     def canonical_f32_bits(v : Float32) : UInt32
       bits = v.unsafe_as(UInt32)
@@ -215,6 +252,8 @@ module Arrow
       bits
     end
 
+    # Returns the canonical `UInt64` representation of `v`, normalizing `-0.0` to `+0.0`
+    # and collapsing all NaN payloads to `CANONICAL_F64_NAN_BITS`.
     @[AlwaysInline]
     def canonical_f64_bits(v : Float64) : UInt64
       bits = v.unsafe_as(UInt64)
