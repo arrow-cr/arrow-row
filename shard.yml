@@ -1,6 +1,5 @@
 name: arrow-row
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -12,6 +11,10 @@ dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-row
+repository: https://github.com/arrow-cr/arrow-row
+documentation: https://arrow-cr.github.io/arrow-row
 
 crystal: '>= 1.22.0'
 license: MIT
