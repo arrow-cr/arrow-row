@@ -31,6 +31,7 @@ module Arrow
     # Number of encoded rows in this arena.
     getter row_count : Int32
 
+    # Wraps encoded `data` and `offsets` buffers for `row_count` rows.
     def initialize(@data : AlignedBuffer, @offsets : AlignedBuffer, @row_count : Int32)
     end
 
