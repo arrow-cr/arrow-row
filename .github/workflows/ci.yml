@@ -7,10 +7,15 @@ on:
     branches: [main]
   workflow_dispatch:
 
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     name: "Test (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
