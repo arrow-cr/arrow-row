@@ -15,13 +15,7 @@ describe Arrow::RowEncoder do
       encoded.offsets.byte_length.should eq((5 * sizeof(UInt64)).to_i64)
       encoded.offsets.size.should eq(5 * sizeof(UInt64))
 
-      decoded = Arrow::RowEncoder.decode(
-        encoded.data.data_ptr,
-        encoded.offsets_ptr,
-        4,
-        cols.map(&.data_type),
-        pool
-      )
+      decoded = Arrow::RowEncoder.decode(encoded, cols.map(&.data_type), pool)
       decoded[0].as(Arrow::Int64Array).to_a.should eq([10_i64, nil, -30_i64, 40_i64])
       decoded[1].as(Arrow::Float64Array)[0].should eq(0.0)
       decoded[1].as(Arrow::Float64Array)[1].should eq(0.0)
@@ -32,7 +26,7 @@ describe Arrow::RowEncoder do
 
       off32_buf = Arrow::AlignedBuffer.allocate(5 * sizeof(UInt32), pool: pool, zero: false)
       5.times { |i| off32_buf.as_ptr(UInt32)[i] = encoded.offsets_ptr[i].to_u32 }
-      decoded32 = Arrow::RowEncoder.decode(
+      decoded32 = Arrow::RowEncoder.unsafe_decode(
         encoded.data.data_ptr,
         off32_buf.as_ptr(UInt32),
         4,
@@ -57,12 +51,12 @@ describe Arrow::RowEncoder do
       strs = Arrow::Utf8ViewArray.from_values(["alpha", "long-string-exceeding-twelve-bytes", "z"], pool: pool)
 
       enc_u = Arrow::RowEncoder.encode([u64, strs] of Arrow::ColumnArray, 3, pool)
-      dec_u = Arrow::RowEncoder.decode(enc_u.data.data_ptr, enc_u.offsets_ptr, 3, [u64.data_type, strs.data_type], pool)
+      dec_u = Arrow::RowEncoder.decode(enc_u, [u64.data_type, strs.data_type], pool)
       dec_u[0].as(Arrow::UInt64Array).to_a.should eq([1_u64, 2_u64, 3_u64])
       dec_u[1].as(Arrow::Utf8ViewArray).to_a.should eq(["alpha", "long-string-exceeding-twelve-bytes", "z"])
 
       enc_i = Arrow::RowEncoder.encode([i64, strs] of Arrow::ColumnArray, 3, pool)
-      dec_i = Arrow::RowEncoder.decode(enc_i.data.data_ptr, enc_i.offsets_ptr, 3, [i64.data_type, strs.data_type], pool)
+      dec_i = Arrow::RowEncoder.decode(enc_i, [i64.data_type, strs.data_type], pool)
       dec_i[0].as(Arrow::Int64Array).to_a.should eq([-1_i64, 0_i64, 99_i64])
       dec_i[1].as(Arrow::Utf8ViewArray).to_a.should eq(["alpha", "long-string-exceeding-twelve-bytes", "z"])
 
@@ -123,7 +117,7 @@ describe Arrow::RowEncoder do
 
       cols = [dec, bin, iv, ca, na] of Arrow::ColumnArray
       enc = Arrow::RowEncoder.encode(cols, 3, pool)
-      decoded = Arrow::RowEncoder.decode(enc.data.data_ptr, enc.offsets_ptr, 3, cols.map(&.data_type), pool)
+      decoded = Arrow::RowEncoder.decode(enc, cols.map(&.data_type), pool)
 
       decoded[0].as(Arrow::Decimal128Array).to_a.should eq([12345_i128, nil, -99_i128])
       decoded[1].as(Arrow::BinaryViewArray).to_a.should eq([Bytes[0, 1], nil, Bytes[9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12, 13, 14]])
@@ -216,7 +210,7 @@ describe Arrow::RowEncoder do
       [64_i64, 128_i64, 192_i64, 256_i64, 384_i64, 512_i64, 768_i64].each do |lim|
         with_checked_pool(limit_bytes: lim) do |dec_pool|
           begin
-            decoded = Arrow::RowEncoder.decode(encoded.data.data_ptr, encoded.offsets_ptr, 8, dts, dec_pool)
+            decoded = Arrow::RowEncoder.decode(encoded, dts, dec_pool)
             decoded.each(&.release)
           rescue Arrow::MemoryLimitError
             dec_pool.used_bytes.should eq(0_i64)
@@ -246,16 +240,16 @@ describe Arrow::RowEncoder do
       empty_enc.offsets_ptr[0].should eq(0_u64)
 
       expect_raises(ArgumentError) do
-        Arrow::RowEncoder.decode(empty_enc.data.data_ptr, empty_enc.offsets_ptr, -1, [Arrow::DataType.int64], pool)
+        Arrow::RowEncoder.unsafe_decode(empty_enc.data.data_ptr, empty_enc.offsets_ptr, -1, [Arrow::DataType.int64], pool)
       end
 
       off32 = Arrow::AlignedBuffer.allocate(sizeof(UInt32).to_i64, pool: pool, zero: true)
       expect_raises(ArgumentError) do
-        Arrow::RowEncoder.decode(empty_enc.data.data_ptr, off32.as_ptr(UInt32), -1, [Arrow::DataType.int64], pool)
+        Arrow::RowEncoder.unsafe_decode(empty_enc.data.data_ptr, off32.as_ptr(UInt32), -1, [Arrow::DataType.int64], pool)
       end
       off32.release
 
-      empty_dec = Arrow::RowEncoder.decode(empty_enc.data.data_ptr, empty_enc.offsets_ptr, 0, [Arrow::DataType.int64], pool)
+      empty_dec = Arrow::RowEncoder.decode(empty_enc, [Arrow::DataType.int64], pool)
       empty_dec.size.should eq(1)
       empty_dec[0].length.should eq(0)
       empty_dec.each(&.release)
@@ -304,7 +298,7 @@ describe Arrow::RowEncoder do
 
       cols = [dict_u, dict_val_null, dict_i64, dict_bin] of Arrow::ColumnArray
       enc = Arrow::RowEncoder.encode(cols, 6, pool)
-      dec = Arrow::RowEncoder.decode(enc.data.data_ptr, enc.offsets_ptr, 6, cols.map(&.data_type), pool)
+      dec = Arrow::RowEncoder.decode(enc, cols.map(&.data_type), pool)
 
       du = dec[0].as(Arrow::DictionaryArray)
       du.data_type.should eq(dict_u.data_type)
@@ -347,7 +341,7 @@ describe Arrow::RowEncoder do
       # Single-column decode preserves caller's offsets buffer untouched
       enc_single = Arrow::RowEncoder.encode([dict_u] of Arrow::ColumnArray, 6, pool)
       orig_offsets = (0..6).map { |i| enc_single.offsets_ptr[i] }
-      dec_single = Arrow::RowEncoder.decode(enc_single.data.data_ptr, enc_single.offsets_ptr, 6, [dict_u.data_type], pool)
+      dec_single = Arrow::RowEncoder.decode(enc_single, [dict_u.data_type], pool)
       (0..6).map { |i| enc_single.offsets_ptr[i] }.should eq(orig_offsets)
       ds = dec_single[0].as(Arrow::DictionaryArray)
       (0...6).map { |i| ds.value_string_at?(i) }.should eq(
@@ -371,7 +365,7 @@ describe Arrow::RowEncoder do
 
       sel = Arrow::SelectionVector.from_indices([4_u32, 2_u32, 1_u32, 0_u32], pool: pool)
       enc = Arrow::RowEncoder.encode(cols, sel.length, pool, selection: sel)
-      dec = Arrow::RowEncoder.decode(enc.data.data_ptr, enc.offsets_ptr, sel.length, cols.map(&.data_type), pool)
+      dec = Arrow::RowEncoder.decode(enc, cols.map(&.data_type), pool)
 
       dec[0].as(Arrow::Int64Array).to_a.should eq([50_i64, 30_i64, nil, 10_i64])
       dec[1].as(Arrow::Utf8ViewArray).to_a.should eq(["four", "two-long-string-entry", "one", "zero"])
@@ -441,7 +435,7 @@ describe Arrow::RowEncoder do
           end
 
           begin
-            d = Arrow::RowEncoder.decode(encoded.data.data_ptr, encoded.offsets_ptr, 8, dts, p)
+            d = Arrow::RowEncoder.decode(encoded, dts, p)
             d.each(&.release)
           rescue Arrow::MemoryLimitError
             p.used_bytes.should eq(0_i64)
@@ -495,5 +489,47 @@ describe Arrow::RowEncoder do
       enc.release
       cols.each(&.release)
     end
+  end
+
+  it "keeps equal keys in input order in sort_indices (stable, ascending and descending, all size paths)" do
+    with_checked_pool do |pool|
+      # 100/200 rows take the small path; 256+ the radix path. The long shared
+      # string prefix forces full-row tie-breaking.
+      [100, 200, 256, 1000].each do |n|
+        ints = Array(Int64).new(n) { |i| ((i * 7) % 5).to_i64 }
+        strs = Array(String).new(n) { |i| "shared-prefix-#{(i * 11) % 4}" }
+        nums = Arrow::Int64Array.from_values(ints, pool: pool)
+        text = Arrow::Utf8ViewArray.from_values(strs, pool: pool)
+        [{nums, false}, {nums, true}, {text, false}, {text, true}].each do |col, desc|
+          enc = Arrow::RowEncoder.encode_sortable([col] of Arrow::ColumnArray, n, descending: [desc], nulls_first: [true], pool: pool)
+          sel = enc.sort_indices(pool)
+          keys = col.is_a?(Arrow::Int64Array) ? ints.map(&.to_s) : strs
+          expected = (0...n).to_a.sort do |a, b|
+            c = desc ? keys[b] <=> keys[a] : keys[a] <=> keys[b]
+            c == 0 ? a <=> b : c
+          end
+          sel.to_a.should eq(expected.map(&.to_u32))
+          sel.release
+          enc.release
+        end
+        nums.release
+        text.release
+      end
+    end
+  end
+end
+
+describe "Arrow::RowEncoder.encode without enough memory" do
+  it "gives everything back when the nulls of a run-end encoded column cannot be counted" do
+    source = Arrow::MemoryPool.new(limit_bytes: 128_i64)
+    ends = Arrow::Int32Array.from_values([600, 1200], pool: source)
+    # One allocation for the ends, and none left for a bitmap of all rows.
+    column = Arrow::RunEndEncodedArray.new(ends, Arrow::NullColumnArray.new(2), 1200)
+    with_checked_pool do |pool|
+      expect_raises(Arrow::MemoryLimitError) { Arrow::RowEncoder.encode([column] of Arrow::ColumnArray, 1200, pool) }
+      pool.used_bytes.should eq(0)
+    end
+    column.release
+    source.used_bytes.should eq(0)
   end
 end

@@ -41,3 +41,6 @@ jobs:
 
       - name: Run crystal spec (-Dexecution_context)
         run: crystal spec -Dexecution_context --verbose
+
+      - name: Run crystal spec (--release)
+        run: crystal spec --release --verbose

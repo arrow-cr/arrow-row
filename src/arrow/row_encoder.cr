@@ -9,6 +9,15 @@ module Arrow
   # - Floats canonicalize `-0.0 -> +0.0` and collapse all NaNs to one quiet NaN
   #   bit pattern so key equality matches SQL semantics.
   # - Strings (`Utf8ViewArray`) write a 4-byte `UInt32` length prefix + raw bytes.
+  # - Decimals, dates, times and other fixed-width values write their storage value, so
+  #   two columns only produce comparable keys if they have the same type.
+  # - Structs and fixed-size lists write the cells of their fields or elements; lists,
+  #   list views and maps write a `UInt32` element count + one cell per element (map
+  #   entries keep their order, so maps listing the same entries in another order are
+  #   different keys).
+  # - Unions write the type id of the member + its cell; a row whose member value is
+  #   null is just null.
+  # - Dictionaries and run-end encoded columns write the value they refer to.
   # - Encoded keys can be decoded directly back into `ColumnArray`s via `RowEncoder.decode`.
   #
   # Call `#release` when finished to recycle the backing `data` and `offsets` buffers.
@@ -36,12 +45,14 @@ module Arrow
     end
 
     # Raw pointer to the `UInt64[row_count + 1]` offset table.
+    # Does not keep the rows alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def offsets_ptr : Pointer(UInt64)
       @offsets.as_ptr(UInt64)
     end
 
     # Raw pointer to the first encoded byte of `row`.
+    # Does not keep the rows alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def row_ptr(row : Int32) : Pointer(UInt8)
       @data.data_ptr + offsets_ptr[row]
@@ -54,6 +65,7 @@ module Arrow
     end
 
     # Zero-copy `Bytes` slice for encoded row `row` (valid while `self` is live).
+    # Does not keep the rows alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def row_bytes(row : Int32) : Bytes
       Bytes.new(row_ptr(row), row_len(row))
@@ -65,159 +77,27 @@ module Arrow
       @offsets.release
     end
 
-    private struct SortEntry
-      property key : UInt64
-      property idx : UInt32
-      property pad : UInt32
-
-      def initialize(@key : UInt64, @idx : UInt32)
-        @pad = 0_u32
-      end
-    end
-
     # Returns row indices sorted in ascending lexicographic order of the encoded
     # sortable bytes (as produced by `RowEncoder.encode_sortable`).
-    # Uses an adaptive skip-constant-byte LSD radix sort on the 8-byte big-endian
-    # key prefix, followed by full-key tie-breaking via `compare_sortable_bytes`.
+    # The sort is stable: rows with equal keys keep their input order.
+    #
+    # Cost adapts to the bits that vary between rows: a counting sort when they span
+    # a small range (low-cardinality or small integers), radix passes otherwise, and
+    # comparisons only for rows that agree on more than 64 varying bits.
     def sort_indices(pool : MemoryPool = MemoryPool.default) : SelectionVector
-      n = @row_count
-      if n == 0
-        return SelectionVector.new(AlignedBuffer.allocate(0_i64, pool: pool, zero: false), 0)
-      end
-
-      out_buf = AlignedBuffer.allocate(n.to_i64 * sizeof(UInt32).to_i64, pool: pool, zero: false)
-      if n == 1
-        out_buf.as_ptr(UInt32)[0] = 0_u32
-        return SelectionVector.new(out_buf, 1)
-      end
-
-      buf_a : AlignedBuffer? = nil
-      buf_b : AlignedBuffer? = nil
+      count = @row_count
+      buf = AlignedBuffer.allocate(count.to_i64 * sizeof(UInt32), pool: pool, zero: false)
       begin
-        data_ptr = @data.data_ptr
-        off_ptr = offsets_ptr
-
-        # Small inputs: direct insertion/quicksort without radix overhead
-        if n < 256
-          out_ptr = out_buf.as_ptr(UInt32)
-          n.times { |i| out_ptr[i] = i.to_u32 }
-          Slice(UInt32).new(out_ptr, n).unstable_sort! do |a, b|
-            oa = off_ptr[a]
-            ob = off_ptr[b]
-            la = (off_ptr[a + 1] - oa).to_i32
-            lb = (off_ptr[b + 1] - ob).to_i32
-            RowEncoder.compare_sortable_bytes(Bytes.new(data_ptr + oa, la), Bytes.new(data_ptr + ob, lb))
-          end
-          return SelectionVector.new(out_buf, n)
-        end
-
-        buf_a = AlignedBuffer.allocate(n.to_i64 * sizeof(SortEntry).to_i64, pool: pool, zero: false)
-        buf_b = AlignedBuffer.allocate(n.to_i64 * sizeof(SortEntry).to_i64, pool: pool, zero: false)
-        src = buf_a.as_ptr(SortEntry)
-        dst = buf_b.as_ptr(SortEntry)
-
-        # Single pass: extract big-endian 8-byte prefix keys + all 8 byte histograms
-        hists = StaticArray(UInt32, 2048).new(0_u32) # 8 * 256
-        hp = hists.to_unsafe
-        n.times do |r|
-          oa = off_ptr[r]
-          len = (off_ptr[r + 1] - oa).to_i32
-          k = if len >= 8
-                w = 0_u64
-                Intrinsics.memcpy(pointerof(w).as(Void*), (data_ptr + oa).as(Void*), 8_u64, false)
-                {% if flag?(:big_endian) %} w {% else %} Intrinsics.bswap64(w) {% end %}
-              else
-                w = 0_u64
-                p = data_ptr + oa
-                len.times { |bi| w |= p[bi].to_u64 << (56 - (bi << 3)) }
-                w
-              end
-          src[r] = SortEntry.new(k, r.to_u32)
-          hp[(k & 0xFF_u64)] += 1_u32
-          hp[256 + ((k >> 8) & 0xFF_u64)] += 1_u32
-          hp[512 + ((k >> 16) & 0xFF_u64)] += 1_u32
-          hp[768 + ((k >> 24) & 0xFF_u64)] += 1_u32
-          hp[1024 + ((k >> 32) & 0xFF_u64)] += 1_u32
-          hp[1280 + ((k >> 40) & 0xFF_u64)] += 1_u32
-          hp[1536 + ((k >> 48) & 0xFF_u64)] += 1_u32
-          hp[1792 + (k >> 56)] += 1_u32
-        end
-
-        n_u32 = n.to_u32
-        8.times do |pass|
-          h = hp + (pass << 8)
-          shift = pass << 3
-          # Skip pass if all entries share the same byte value
-          first_b = ((src[0].key >> shift) & 0xFF_u64).to_i32
-          next if h[first_b] == n_u32
-
-          # Prefix sum -> bucket start offsets
-          acc = 0_u32
-          256.times do |b|
-            c = h[b]
-            h[b] = acc
-            acc += c
-          end
-
-          n.times do |r|
-            e = src[r]
-            bucket = (e.key >> shift) & 0xFF_u64
-            pos = h[bucket]
-            h[bucket] = pos + 1_u32
-            dst[pos] = e
-          end
-          src, dst = dst, src
-        end
-
-        # Tie-break runs with equal 8-byte prefix using exact full-row comparison
-        i = 0
-        while i < n - 1
-          if src[i].key == src[i + 1].key
-            run_end = i + 2
-            k = src[i].key
-            while run_end < n && src[run_end].key == k
-              run_end += 1
-            end
-            run_len = run_end - i
-            if run_len == 2
-              ra = src[i].idx
-              rb = src[i + 1].idx
-              oa = off_ptr[ra]
-              ob = off_ptr[rb]
-              la = (off_ptr[ra + 1] - oa).to_i32
-              lb = (off_ptr[rb + 1] - ob).to_i32
-              if RowEncoder.compare_sortable_bytes(Bytes.new(data_ptr + oa, la), Bytes.new(data_ptr + ob, lb)) > 0
-                tmp = src[i]
-                src[i] = src[i + 1]
-                src[i + 1] = tmp
-              end
-            else
-              Slice(SortEntry).new(src + i, run_len).unstable_sort! do |ea, eb|
-                ra = ea.idx
-                rb = eb.idx
-                oa = off_ptr[ra]
-                ob = off_ptr[rb]
-                la = (off_ptr[ra + 1] - oa).to_i32
-                lb = (off_ptr[rb + 1] - ob).to_i32
-                RowEncoder.compare_sortable_bytes(Bytes.new(data_ptr + oa, la), Bytes.new(data_ptr + ob, lb))
-              end
-            end
-            i = run_end
-          else
-            i += 1
-          end
-        end
-
-        out_ptr = out_buf.as_ptr(UInt32)
-        n.times { |r| out_ptr[r] = src[r].idx }
-        SelectionVector.new(out_buf, n)
+        rows = buf.as_ptr(UInt32)
+        count.times { |i| rows[i] = i.to_u32! }
+        RowSorter.new(self, pool).sort(rows, count)
+        SelectionVector.new(buf, count)
       rescue ex
-        out_buf.release
+        buf.release
         raise ex
-      ensure
-        buf_b.try(&.release)
-        buf_a.try(&.release)
       end
+    ensure
+      Arrow.keep_alive(self)
     end
   end
 
@@ -228,7 +108,7 @@ module Arrow
   # pool = Arrow::MemoryPool.new
   # col = Arrow::Utf8ViewArray.from_values(["b", "a", "c"], pool: pool)
   # rows = Arrow::RowEncoder.encode([col] of Arrow::ColumnArray, 3, pool: pool)
-  # decoded = Arrow::RowEncoder.decode(rows.data.data_ptr, rows.offsets_ptr, 3, [Arrow::DataType.utf8_view], pool: pool)
+  # decoded = Arrow::RowEncoder.decode(rows, [Arrow::DataType.utf8_view], pool: pool)
   # decoded[0].as(Arrow::Utf8ViewArray).to_a # => ["b", "a", "c"]
   # decoded.each(&.release)
   # rows.release
@@ -237,10 +117,23 @@ module Arrow
   module RowEncoder
     extend self
 
+    # Canonical quiet NaN bit pattern used for `Float16` key normalization.
+    CANONICAL_F16_NAN_BITS = 0x7E00_u16
     # Canonical quiet NaN bit pattern used for `Float32` key normalization.
     CANONICAL_F32_NAN_BITS = 0x7FC0_0000_u32
     # Canonical quiet NaN bit pattern used for `Float64` key normalization.
     CANONICAL_F64_NAN_BITS = 0x7FF8_0000_0000_0000_u64
+
+    # Returns the canonical `UInt16` representation of `v`, normalizing `-0.0` to `+0.0`
+    # and collapsing all NaN payloads to `CANONICAL_F16_NAN_BITS`.
+    @[AlwaysInline]
+    def canonical_f16_bits(v : Float16) : UInt16
+      bits = v.bits
+      abs_bits = bits & 0x7FFF_u16
+      bits = CANONICAL_F16_NAN_BITS if abs_bits > 0x7C00_u16
+      bits = 0_u16 if abs_bits == 0_u16
+      bits
+    end
 
     # Returns the canonical `UInt32` representation of `v`, normalizing `-0.0` to `+0.0`
     # and collapsing all NaN payloads to `CANONICAL_F32_NAN_BITS`.
@@ -357,7 +250,10 @@ module Arrow
       selection : SelectionVector? = nil,
     ) : EncodedRows
       validate_encode_inputs(columns, row_count, selection)
-      columns.each { |c| validate_supported_column(c) }
+      columns.each do |column|
+        validate_supported_column(column)
+        column.ensure_readable
+      end
 
       if row_count == 0
         offsets_buf = AlignedBuffer.allocate(sizeof(UInt64).to_i64, pool: pool, zero: false)
@@ -365,6 +261,8 @@ module Arrow
         return EncodedRows.new(AlignedBuffer.allocate(0_i64, pool: pool), offsets_buf, 0)
       end
 
+      # The first count of nulls may allocate, so it comes before anything is held.
+      columns.each(&.null_count) if selection.nil? && columns.size <= 2
       offsets_buf = AlignedBuffer.allocate((row_count.to_i64 + 1) * sizeof(UInt64), pool: pool, zero: false)
       off_ptr = offsets_buf.as_ptr(UInt64)
 
@@ -401,35 +299,31 @@ module Arrow
       # General 2-pass column-major encoding:
       # Pass 1 measures exact per-row byte lengths into off_ptr[1..row_count] + fixed_per_row.
       # Pass 2 scatters each column in a monomorphic loop directly into the exact-sized arena.
-      sel_ptr = selection ? selection.indices_ptr : Pointer(UInt32).null
       data_buf : AlignedBuffer? = nil
       cursors_buf : AlignedBuffer? = nil
+      sources : RowSources? = nil
       begin
+        sources = RowSources.new(columns, row_count, selection, pool)
         AlignedLibC.memset(off_ptr.as(Void*), 0, ((row_count.to_i64 + 1) * sizeof(UInt64)).to_u64)
         fixed_per_row = 0_u64
         row_lens = off_ptr + 1
-        columns.each do |col|
+        sources.each do |col, sel_ptr|
           fixed_per_row += measure_column(col, row_count, sel_ptr, row_lens)
         end
 
-        acc = 0_u64
-        off_ptr[0] = 0_u64
-        row_count.times do |r|
-          acc += off_ptr[r + 1] + fixed_per_row
-          off_ptr[r + 1] = acc
-        end
-        total_bytes = acc
+        total_bytes = accumulate_row_lengths(off_ptr, row_count, fixed_per_row)
 
         data_buf = AlignedBuffer.allocate(total_bytes.to_i64, pool: pool, zero: false)
         dst = data_buf.data_ptr
 
         if columns.size == 1
-          scatter_column(columns[0], row_count, sel_ptr, dst, off_ptr, update_cursors: false)
+          col, sel_ptr = sources[0]
+          scatter_column(col, row_count, sel_ptr, dst, off_ptr, update_cursors: false)
         elsif columns.size > 1
           cursors_buf = AlignedBuffer.allocate(row_count.to_i64 * sizeof(UInt64), pool: pool, zero: false)
           cur_ptr = cursors_buf.as_ptr(UInt64)
           AlignedLibC.memcpy(cur_ptr.as(Void*), off_ptr.as(Void*), (row_count.to_i64 * sizeof(UInt64)).to_u64)
-          columns.each do |col|
+          sources.each do |col, sel_ptr|
             scatter_column(col, row_count, sel_ptr, dst, cur_ptr, update_cursors: true)
           end
         end
@@ -441,73 +335,20 @@ module Arrow
         raise ex
       ensure
         cursors_buf.try(&.release)
+        sources.try(&.release)
       end
-    end
-
-    # Decodes `row_count` canonical rows back into typed `ColumnArray`s (64-bit offsets).
-    def decode(
-      data_ptr : Pointer(UInt8),
-      offsets_ptr : Pointer(UInt64),
-      row_count : Int32,
-      data_types : Array(DataType),
-      pool : MemoryPool = MemoryPool.default,
-    ) : Array(ColumnArray)
-      raise ArgumentError.new("Negative row_count: #{row_count}") if row_count < 0
-      return [] of ColumnArray if data_types.empty?
-
-      if data_types.size == 1 || row_count == 0
-        out_cols = Array(ColumnArray).new(data_types.size)
-        begin
-          data_types.each do |dt|
-            out_cols << decode_column(data_ptr, offsets_ptr, row_count, dt, pool, update_cursors: false)
-          end
-          return out_cols
-        rescue ex
-          out_cols.each(&.release)
-          raise ex
-        end
-      end
-
-      cursors = AlignedBuffer.allocate(row_count.to_i64 * sizeof(UInt64), pool: pool, zero: false)
-      cur_ptr = cursors.as_ptr(UInt64)
-      AlignedLibC.memcpy(cur_ptr.as(Void*), offsets_ptr.as(Void*), (row_count.to_i64 * sizeof(UInt64)).to_u64)
-      decode_with_cursors(data_ptr, cursors, row_count, data_types, pool)
-    end
-
-    # Backward-compatible overload for callers passing 32-bit offsets.
-    def decode(
-      data_ptr : Pointer(UInt8),
-      offsets_ptr : Pointer(UInt32),
-      row_count : Int32,
-      data_types : Array(DataType),
-      pool : MemoryPool = MemoryPool.default,
-    ) : Array(ColumnArray)
-      raise ArgumentError.new("Negative row_count: #{row_count}") if row_count < 0
-      return [] of ColumnArray if data_types.empty?
-
-      if data_types.size == 1 || row_count == 0
-        out_cols = Array(ColumnArray).new(data_types.size)
-        begin
-          data_types.each do |dt|
-            out_cols << decode_column(data_ptr, offsets_ptr, row_count, dt, pool, update_cursors: false)
-          end
-          return out_cols
-        rescue ex
-          out_cols.each(&.release)
-          raise ex
-        end
-      end
-
-      cursors = AlignedBuffer.allocate(row_count.to_i64 * sizeof(UInt64), pool: pool, zero: false)
-      cur_ptr = cursors.as_ptr(UInt64)
-      row_count.times { |r| cur_ptr[r] = offsets_ptr[r].to_u64 }
-      decode_with_cursors(data_ptr, cursors, row_count, data_types, pool)
+    ensure
+      Arrow.keep_alive(cursors_buf, selection)
     end
 
     # Order-preserving big-endian sign-flipped key encoding for memcmp sorting.
-    # Supports `Int8..Int64`, `UInt8..UInt64`, `Float32`, `Float64`, `Boolean`,
-    # `Utf8View`, `BinaryView`, `Decimal128`, `Interval`, `ConstantArray`,
-    # `NullColumnArray`, and `DictionaryArray`.
+    # Supports every array type and can be decoded with `.decode_sortable`.
+    #
+    # Dictionaries and run-end encoded columns sort by value, structs field by field,
+    # unions by type id and then by value, and lists (and maps, as lists of entries)
+    # lexicographically with a prefix before the longer list.
+    # `descending` reverses values at every nesting level, while `nulls_first` alone
+    # decides where nulls go, also for nested nulls.
     def encode_sortable(
       columns : Array(ColumnArray),
       row_count : Int32,
@@ -517,17 +358,11 @@ module Arrow
       selection : SelectionVector? = nil,
     ) : EncodedRows
       validate_encode_inputs(columns, row_count, selection)
-      if desc = descending
-        unless desc.size == columns.size
-          raise ArgumentError.new("descending size (#{desc.size}) != columns size (#{columns.size})")
-        end
+      validate_sort_options(columns.size, descending, nulls_first)
+      columns.each do |column|
+        validate_supported_column(column)
+        column.ensure_readable
       end
-      if nf = nulls_first
-        unless nf.size == columns.size
-          raise ArgumentError.new("nulls_first size (#{nf.size}) != columns size (#{columns.size})")
-        end
-      end
-      columns.each { |c| validate_supported_column(c) }
 
       if row_count == 0
         offsets_buf = AlignedBuffer.allocate(sizeof(UInt64).to_i64, pool: pool, zero: false)
@@ -537,28 +372,23 @@ module Arrow
 
       offsets_buf = AlignedBuffer.allocate((row_count.to_i64 + 1) * sizeof(UInt64), pool: pool, zero: false)
       off_ptr = offsets_buf.as_ptr(UInt64)
-      sel_ptr = selection ? selection.indices_ptr : Pointer(UInt32).null
       data_buf : AlignedBuffer? = nil
       cursors_buf : AlignedBuffer? = nil
+      sources : RowSources? = nil
 
       begin
+        sources = RowSources.new(columns, row_count, selection, pool)
         AlignedLibC.memset(off_ptr.as(Void*), 0, ((row_count.to_i64 + 1) * sizeof(UInt64)).to_u64)
         fixed_per_row = 0_u64
         row_lens = off_ptr + 1
         col_has_zeros = Array(Bool).new(columns.size, true)
-        columns.each_with_index do |col, ci|
+        sources.each_with_index do |(col, sel_ptr), ci|
           fixed_part, has_z = measure_sortable_column(col, row_count, sel_ptr, row_lens)
           fixed_per_row += fixed_part
           col_has_zeros[ci] = has_z
         end
 
-        acc = 0_u64
-        off_ptr[0] = 0_u64
-        row_count.times do |r|
-          acc += off_ptr[r + 1] + fixed_per_row
-          off_ptr[r + 1] = acc
-        end
-        total_bytes = acc
+        total_bytes = accumulate_row_lengths(off_ptr, row_count, fixed_per_row)
 
         data_buf = AlignedBuffer.allocate(total_bytes.to_i64, pool: pool, zero: false)
         dst = data_buf.data_ptr
@@ -566,12 +396,13 @@ module Arrow
         if columns.size == 1
           is_desc = descending ? descending[0] : false
           is_nf = nulls_first ? nulls_first[0] : false
-          scatter_sortable_column(columns[0], row_count, sel_ptr, dst, off_ptr, is_desc, is_nf, update_cursors: false, has_zeros: col_has_zeros[0])
+          col, sel_ptr = sources[0]
+          scatter_sortable_column(col, row_count, sel_ptr, dst, off_ptr, is_desc, is_nf, update_cursors: false, has_zeros: col_has_zeros[0])
         elsif columns.size > 1
           cursors_buf = AlignedBuffer.allocate(row_count.to_i64 * sizeof(UInt64), pool: pool, zero: false)
           cur_ptr = cursors_buf.as_ptr(UInt64)
           AlignedLibC.memcpy(cur_ptr.as(Void*), off_ptr.as(Void*), (row_count.to_i64 * sizeof(UInt64)).to_u64)
-          columns.each_with_index do |col, ci|
+          sources.each_with_index do |(col, sel_ptr), ci|
             is_desc = descending ? descending[ci] : false
             is_nf = nulls_first ? nulls_first[ci] : false
             scatter_sortable_column(col, row_count, sel_ptr, dst, cur_ptr, is_desc, is_nf, update_cursors: true, has_zeros: col_has_zeros[ci])
@@ -585,7 +416,10 @@ module Arrow
         raise ex
       ensure
         cursors_buf.try(&.release)
+        sources.try(&.release)
       end
+    ensure
+      Arrow.keep_alive(cursors_buf, selection)
     end
 
     # Compares two sortable encoded byte slices using fast 64-bit big-endian
@@ -668,22 +502,146 @@ module Arrow
           end
         end
       end
+    ensure
+      Arrow.keep_alive(selection)
+    end
+
+    # Turns the row lengths in `off_ptr[1..]` into end offsets; returns the total size.
+    private def accumulate_row_lengths(off_ptr : Pointer(UInt64), row_count : Int32, fixed_per_row : UInt64) : UInt64
+      acc = 0_u64
+      longest = 0_u64
+      off_ptr[0] = 0_u64
+      row_count.times do |r|
+        len = off_ptr[r + 1] + fixed_per_row
+        longest = len if len > longest
+        acc += len
+        off_ptr[r + 1] = acc
+      end
+      check_row_length(longest)
+      acc
+    end
+
+    # Row lengths are `Int32` (`EncodedRows#row_bytes`).
+    private def check_row_length(length : UInt64) : Nil
+      raise UnsupportedError.new("Encoded row of #{length} bytes exceeds #{Int32::MAX}") if length > Int32::MAX
+    end
+
+    # Checks rows of a text and *extra* bytes, which can only be too long if *total* is.
+    private def check_row_lengths(views : Pointer(StringView), row_count : Int32, extra : Int32, total : Int64) : Nil
+      return if total <= Int32::MAX
+      row_count.times { |r| check_row_length(views[r].length.to_u64 + extra) }
     end
 
     private def validate_supported_column(col : ColumnArray) : Nil
       case col
       when ConstantArray
         validate_supported_column(col.value)
-      when DictionaryArray
+      when DictionaryArray, RunEndEncodedArray, ListArray, ListViewArray, FixedSizeListArray
         validate_supported_column(col.values)
+      when StructArray, UnionArray
+        col.children.each { |c| validate_supported_column(c) }
+      when MapArray
+        validate_supported_column(col.entries)
       when NullColumnArray,
            Int8Array, Int16Array, Int32Array, Int64Array,
            UInt8Array, UInt16Array, UInt32Array, UInt64Array,
-           Float32Array, Float64Array, BooleanArray,
-           Decimal128Array, IntervalArray, Utf8ViewArray, BinaryViewArray
+           Float16Array, Float32Array, Float64Array, BooleanArray,
+           Decimal128Array, Int256Array, FixedSizeBinaryArray,
+           IntervalArray, Utf8ViewArray, BinaryViewArray
         nil
       else
         raise UnsupportedError.new("RowEncoder does not support #{col.class}")
+      end
+    end
+
+    # The columns to encode, each with the position of its values for every row (a null
+    # pointer when rows and values line up). Runs are looked up here, once per column.
+    private struct RowSources
+      include Indexable({ColumnArray, Pointer(UInt32)})
+
+      @columns : Array({ColumnArray, Pointer(UInt32)})
+      @runs = [] of SelectionVector
+
+      def initialize(columns : Array(ColumnArray), row_count : Int32, selection : SelectionVector?, pool : MemoryPool)
+        selected = selection ? selection.indices_ptr : Pointer(UInt32).null
+        @columns = Array({ColumnArray, Pointer(UInt32)}).new(columns.size)
+        begin
+          columns.each do |column|
+            rows = selected
+            while column.is_a?(RunEndEncodedArray)
+              @runs << (runs = column.value_indices(pool))
+              positions = runs.indices_ptr
+              unless rows.null?
+                @runs << (picked = SelectionVector.new(AlignedBuffer.allocate(row_count.to_i64 * sizeof(UInt32), pool: pool, zero: false), row_count))
+                row_count.times { |r| picked.indices_ptr[r] = positions[rows[r]] }
+                positions = picked.indices_ptr
+              end
+              rows = positions
+              column = column.values
+            end
+            @columns << {column.as(ColumnArray), rows}
+          end
+        rescue ex
+          release
+          raise ex
+        end
+      end
+
+      def size : Int32
+        @columns.size
+      end
+
+      def unsafe_fetch(index : Int) : {ColumnArray, Pointer(UInt32)}
+        @columns.unsafe_fetch(index)
+      end
+
+      def release : Nil
+        @runs.each(&.release)
+      end
+    end
+
+    # Whether the cell is null. Dictionary and run-end encoded cells are looked up by the
+    # callers, except inside a union, which is null if the value of its member is.
+    @[AlwaysInline]
+    private def null_cell?(col : ColumnArray, row : Int32) : Bool
+      return true if col.is_a?(NullColumnArray)
+      col.is_a?(UnionArray) ? null_member?(col, row) : col.null?(row)
+    end
+
+    private def null_member?(col : UnionArray, row : Int32) : Bool
+      member, index = col.locate(row)
+      loop do
+        case member
+        when NullColumnArray
+          return true
+        when UnionArray
+          return null_member?(member, index)
+        when ConstantArray
+          member, index = member.value, 0
+        when RunEndEncodedArray
+          member, index = member.values, member.physical_index(index)
+        when DictionaryArray
+          return true if member.null?(index)
+          key = member.key_at(index)
+          unless 0 <= key < member.values.length
+            raise IndexOutOfBoundsError.new("Dictionary key #{key} out of bounds for dictionary size #{member.values.length}")
+          end
+          member, index = member.values, key
+        else
+          return member.null?(index)
+        end
+      end
+    end
+
+    # The child array and element range of a list-like cell.
+    @[AlwaysInline]
+    private def elements_of(col : ListArray | ListViewArray | FixedSizeListArray | MapArray, row : Int32) : {ColumnArray, Int32, Int32}
+      if col.is_a?(MapArray)
+        from, to = col.entry_range(row)
+        {col.entries.as(ColumnArray), from, to}
+      else
+        from, to = col.value_range(row)
+        {col.values, from, to}
       end
     end
 
@@ -701,6 +659,7 @@ module Arrow
       total_bytes = 0_i64
       row_count.times { |r| total_bytes += 5_i64 + vptr[r].length }
       data_buf = begin
+        check_row_lengths(vptr, row_count, 5, total_bytes)
         AlignedBuffer.allocate(total_bytes, pool: pool, zero: false)
       rescue ex
         offsets_buf.release
@@ -734,6 +693,8 @@ module Arrow
         offsets_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(c0)
     end
 
     private def encode_prim64_fast(
@@ -769,6 +730,8 @@ module Arrow
         offsets_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(c0)
     end
 
     private def encode_prim64_utf8_fast(
@@ -783,6 +746,7 @@ module Arrow
       total_bytes = 0_i64
       row_count.times { |r| total_bytes += 14_i64 + vptr[r].length }
       data_buf = begin
+        check_row_lengths(vptr, row_count, 14, total_bytes)
         AlignedBuffer.allocate(total_bytes, pool: pool, zero: false)
       rescue ex
         offsets_buf.release
@@ -820,6 +784,8 @@ module Arrow
         offsets_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(c1, c0)
     end
 
     private def encode_utf8_prim64_fast(
@@ -834,6 +800,7 @@ module Arrow
       total_bytes = 0_i64
       row_count.times { |r| total_bytes += 14_i64 + vptr[r].length }
       data_buf = begin
+        check_row_lengths(vptr, row_count, 14, total_bytes)
         AlignedBuffer.allocate(total_bytes, pool: pool, zero: false)
       rescue ex
         offsets_buf.release
@@ -872,6 +839,8 @@ module Arrow
         offsets_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(c0, c1)
     end
 
     # ------------------------------------------------------------------
@@ -894,7 +863,7 @@ module Arrow
         return 0_u64
       when Int8Array, UInt8Array, BooleanArray
         return measure_fixed_width(col.validity, 1_u64, row_count, sel_ptr, row_lens)
-      when Int16Array, UInt16Array
+      when Int16Array, UInt16Array, Float16Array
         return measure_fixed_width(col.validity, 2_u64, row_count, sel_ptr, row_lens)
       when Int32Array, UInt32Array, Float32Array
         return measure_fixed_width(col.validity, 4_u64, row_count, sel_ptr, row_lens)
@@ -902,7 +871,9 @@ module Arrow
         return measure_fixed_width(col.validity, 8_u64, row_count, sel_ptr, row_lens)
       when Decimal128Array
         return measure_fixed_width(col.validity, 16_u64, row_count, sel_ptr, row_lens)
-      when IntervalArray
+      when Int256Array
+        return measure_fixed_width(col.validity, 32_u64, row_count, sel_ptr, row_lens)
+      when IntervalArray, FixedSizeBinaryArray
         return measure_fixed_width(col.validity, col.byte_width.to_u64, row_count, sel_ptr, row_lens)
       when Utf8ViewArray
         measure_views_column(col.views_ptr, col.validity, row_count, sel_ptr, row_lens)
@@ -910,9 +881,14 @@ module Arrow
       when BinaryViewArray
         measure_views_column(col.views_ptr, col.validity, row_count, sel_ptr, row_lens)
         return 0_u64
+      when ListArray, ListViewArray, FixedSizeListArray, StructArray, MapArray, UnionArray
+        row_count.times { |r| row_lens[r] += measure_single_cell(col, sel_ptr.null? ? r : sel_ptr[r].to_i32) }
+        return 0_u64
       else
         raise UnsupportedError.new("RowEncoder does not support #{col.class}")
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     @[AlwaysInline]
@@ -1010,6 +986,8 @@ module Arrow
           end
         end
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     # Recursive single-cell byte length helper (intentionally NOT @[AlwaysInline]).
@@ -1017,7 +995,7 @@ module Arrow
       if col.is_a?(ConstantArray)
         return measure_single_cell(col.value, 0)
       end
-      if col.is_a?(NullColumnArray) || col.null?(row)
+      if null_cell?(col, row)
         return 1_u64
       end
       if col.is_a?(DictionaryArray)
@@ -1027,18 +1005,108 @@ module Arrow
         end
         return measure_single_cell(col.values, k)
       end
+      if col.is_a?(RunEndEncodedArray)
+        return measure_single_cell(col.values, col.physical_index(row))
+      end
       case col
       when Int8Array, UInt8Array, BooleanArray   then 2_u64
-      when Int16Array, UInt16Array               then 3_u64
+      when Int16Array, UInt16Array, Float16Array then 3_u64
       when Int32Array, UInt32Array, Float32Array then 5_u64
       when Int64Array, UInt64Array, Float64Array then 9_u64
       when Decimal128Array                       then 17_u64
+      when Int256Array                           then 33_u64
       when IntervalArray                         then 1_u64 + col.byte_width.to_u64
+      when FixedSizeBinaryArray                  then 1_u64 + col.byte_width.to_u64
       when Utf8ViewArray                         then 5_u64 + col.views_ptr[row].length.to_u64
       when BinaryViewArray                       then 5_u64 + col.views_ptr[row].length.to_u64
+      when ListArray, ListViewArray, MapArray
+        values, from, to = elements_of(col, row)
+        5_u64 + measure_cells(values, from, to)
+      when FixedSizeListArray
+        values, from, to = elements_of(col, row)
+        1_u64 + measure_cells(values, from, to)
+      when UnionArray
+        member, index = col.locate(row)
+        2_u64 + measure_single_cell(member, index)
+      when StructArray
+        total = 1_u64
+        col.children.each { |c| total += measure_single_cell(c, row) }
+        total
       else
         raise UnsupportedError.new("RowEncoder does not support #{col.class}")
       end
+    end
+
+    # The bytes that the cells of the rows *from*...*to* take together.
+    @[AlwaysInline]
+    private def measure_cells(values : ColumnArray, from : Int32, to : Int32) : UInt64
+      return measure_single_cell(values, from) if to - from == 1
+      measure_many_cells(values, from, to)
+    end
+
+    private def measure_many_cells(values : ColumnArray, from : Int32, to : Int32) : UInt64
+      if width = value_width(values)
+        return fixed_cells(values, from, to, width)
+      end
+      total = 0_u64
+      case values
+      when Utf8ViewArray, BinaryViewArray
+        views = values.views_ptr
+        validity = nulls_of(values)
+        while from < to
+          total += validity && validity.null?(from) ? 1_u64 : 5_u64 + views[from].length
+          from &+= 1
+        end
+      else
+        while from < to
+          total += measure_single_cell(values, from)
+          from &+= 1
+        end
+      end
+      total
+    ensure
+      Arrow.keep_alive(values)
+    end
+
+    # The bytes of a value of an array whose values all have the same number of them.
+    private def value_width(values : ColumnArray) : Int32?
+      case values
+      when Int8Array, UInt8Array, BooleanArray   then 1
+      when Int16Array, UInt16Array, Float16Array then 2
+      when Int32Array, UInt32Array, Float32Array then 4
+      when Int64Array, UInt64Array, Float64Array then 8
+      when Decimal128Array                       then 16
+      when Int256Array                           then 32
+      when IntervalArray                         then values.byte_width
+      when FixedSizeBinaryArray                  then values.byte_width
+      end
+    end
+
+    # A tag for each of the rows *from*...*to*, and *width* bytes for each that has a value.
+    private def fixed_cells(values : ColumnArray, from : Int32, to : Int32, width : Int32) : UInt64
+      count = to - from
+      present = count
+      if validity = nulls_of(values)
+        present = 0
+        bitmap = validity.buffer
+        at = 0
+        while at < count
+          word = ValidityBitmap.read_word_at(bitmap.data_ptr, bitmap.size, validity.bit_offset.to_i64 + from + at)
+          left = count - at
+          word &= (1_u64 << left) &- 1 if left < 64
+          present += word.popcount
+          break if left <= 64
+          at += 64
+        end
+      end
+      count.to_u64 + present.to_u64 * width
+    ensure
+      Arrow.keep_alive(validity)
+    end
+
+    private def nulls_of(values : ColumnArray) : ValidityBitmap?
+      validity = values.validity
+      validity if validity && validity.null_count > 0
     end
 
     private def scatter_column(
@@ -1060,24 +1128,45 @@ module Arrow
         end
       when DictionaryArray
         scatter_dictionary(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when Int8Array       then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when Int16Array      then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when Int32Array      then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when Int64Array      then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when UInt8Array      then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when UInt16Array     then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when UInt32Array     then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when UInt64Array     then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when Float32Array    then scatter_float32(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when Float64Array    then scatter_float64(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when BooleanArray    then scatter_boolean(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when Decimal128Array then scatter_decimal128(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
-      when IntervalArray   then scatter_interval(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when Int8Array    then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when Int16Array   then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when Int32Array   then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when Int64Array   then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when UInt8Array   then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when UInt16Array  then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when UInt32Array  then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when UInt64Array  then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when Float16Array then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when Float32Array then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when Float64Array then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when Int256Array  then scatter_primitive(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when BooleanArray
+        vals = col.values
+        scatter_fixed(col.validity, 1, row_count, sel_ptr, dst, cur_ptr, 0x00_u8, update_cursors) do |p, row|
+          p[0] = vals.valid?(row) ? 1_u8 : 0_u8
+        end
+      when Decimal128Array
+        vals = col.values_ptr
+        scatter_fixed(col.validity, 16, row_count, sel_ptr, dst, cur_ptr, 0x00_u8, update_cursors) do |p, row|
+          write_unaligned(p, vals[row])
+        end
+      when IntervalArray
+        scatter_fixed_bytes(col.values.data_ptr, col.byte_width, col.validity, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when FixedSizeBinaryArray
+        scatter_fixed_bytes(col.values_ptr, col.byte_width, col.validity, row_count, sel_ptr, dst, cur_ptr, update_cursors)
       when Utf8ViewArray   then scatter_views(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
       when BinaryViewArray then scatter_views(col, row_count, sel_ptr, dst, cur_ptr, update_cursors)
+      when ListArray, ListViewArray, FixedSizeListArray, StructArray, MapArray, UnionArray
+        row_count.times do |r|
+          pos = cur_ptr[r]
+          written = write_single_cell(dst + pos, col, sel_ptr.null? ? r : sel_ptr[r].to_i32)
+          cur_ptr[r] = pos + written if update_cursors
+        end
       else
         raise UnsupportedError.new("RowEncoder does not support #{col.class}")
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     private def scatter_constant(
@@ -1109,179 +1198,81 @@ module Arrow
       update_cursors : Bool,
     ) : Nil forall T
       vals = col.values_ptr
-      sz = sizeof(T).to_u64
-      step = 1_u64 + sz
-      if (valid = col.validity) && valid.null_count > 0
+      scatter_fixed(col.validity, sizeof(T), row_count, sel_ptr, dst, cur_ptr, 0x00_u8, update_cursors) do |p, row|
+        put_value(p, vals[row])
+      end
+    ensure
+      Arrow.keep_alive(col)
+    end
+
+    @[AlwaysInline]
+    private def put_value(p : Pointer(UInt8), value : T) : Nil forall T
+      {% if T == Float16 %}
+        write_unaligned(p, canonical_f16_bits(value))
+      {% elsif T == Float32 %}
+        write_unaligned(p, canonical_f32_bits(value))
+      {% elsif T == Float64 %}
+        write_unaligned(p, canonical_f64_bits(value))
+      {% else %}
+        write_unaligned(p, value)
+      {% end %}
+    end
+
+    # Writes a tag per row and yields the position of the `width` value bytes and the
+    # source row for every non-null one.
+    @[AlwaysInline]
+    private def scatter_fixed(
+      validity : ValidityBitmap?,
+      width : Int32,
+      row_count : Int32,
+      sel_ptr : Pointer(UInt32),
+      dst : Pointer(UInt8),
+      cur_ptr : Pointer(UInt64),
+      null_tag : UInt8,
+      update_cursors : Bool,
+      & : Pointer(UInt8), Int32 ->
+    ) : Nil
+      validity = nil if validity && validity.null_count == 0
+      step = 1_u64 + width
+      if validity.nil? && sel_ptr.null?
+        # The common case, in a loop without other decisions.
         row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
           pos = cur_ptr[r]
           p = dst + pos
-          if valid.valid?(src_r)
-            p[0] = 1_u8
-            v = vals[src_r]
-            Intrinsics.memcpy((p + 1).as(Void*), pointerof(v).as(Void*), sz, false)
-            cur_ptr[r] = pos + step if update_cursors
-          else
-            p[0] = 0_u8
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          end
-        end
-      else
-        if sel_ptr.null?
-          row_count.times do |r|
-            pos = cur_ptr[r]
-            p = dst + pos
-            p[0] = 1_u8
-            v = vals[r]
-            Intrinsics.memcpy((p + 1).as(Void*), pointerof(v).as(Void*), sz, false)
-            cur_ptr[r] = pos + step if update_cursors
-          end
-        else
-          row_count.times do |r|
-            pos = cur_ptr[r]
-            p = dst + pos
-            p[0] = 1_u8
-            v = vals[sel_ptr[r].to_i32]
-            Intrinsics.memcpy((p + 1).as(Void*), pointerof(v).as(Void*), sz, false)
-            cur_ptr[r] = pos + step if update_cursors
-          end
-        end
-      end
-    end
-
-    private def scatter_float32(
-      col : Float32Array,
-      row_count : Int32,
-      sel_ptr : Pointer(UInt32),
-      dst : Pointer(UInt8),
-      cur_ptr : Pointer(UInt64),
-      update_cursors : Bool,
-    ) : Nil
-      vals = col.values_ptr
-      valid = col.validity
-      has_nulls = !valid.nil? && valid.null_count > 0
-      row_count.times do |r|
-        src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-        pos = cur_ptr[r]
-        p = dst + pos
-        if has_nulls && valid.not_nil!.null?(src_r)
-          p[0] = 0_u8
-          cur_ptr[r] = pos + 1_u64 if update_cursors
-        else
           p[0] = 1_u8
-          bits = canonical_f32_bits(vals[src_r])
-          Intrinsics.memcpy((p + 1).as(Void*), pointerof(bits).as(Void*), 4_u64, false)
-          cur_ptr[r] = pos + 5_u64 if update_cursors
-        end
-      end
-    end
-
-    private def scatter_float64(
-      col : Float64Array,
-      row_count : Int32,
-      sel_ptr : Pointer(UInt32),
-      dst : Pointer(UInt8),
-      cur_ptr : Pointer(UInt64),
-      update_cursors : Bool,
-    ) : Nil
-      vals = col.values_ptr
-      valid = col.validity
-      has_nulls = !valid.nil? && valid.null_count > 0
-      row_count.times do |r|
-        src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-        pos = cur_ptr[r]
-        p = dst + pos
-        if has_nulls && valid.not_nil!.null?(src_r)
-          p[0] = 0_u8
-          cur_ptr[r] = pos + 1_u64 if update_cursors
-        else
-          p[0] = 1_u8
-          bits = canonical_f64_bits(vals[src_r])
-          Intrinsics.memcpy((p + 1).as(Void*), pointerof(bits).as(Void*), 8_u64, false)
-          cur_ptr[r] = pos + 9_u64 if update_cursors
-        end
-      end
-    end
-
-    private def scatter_boolean(
-      col : BooleanArray,
-      row_count : Int32,
-      sel_ptr : Pointer(UInt32),
-      dst : Pointer(UInt8),
-      cur_ptr : Pointer(UInt64),
-      update_cursors : Bool,
-    ) : Nil
-      vals = col.values
-      valid = col.validity
-      has_nulls = !valid.nil? && valid.null_count > 0
-      row_count.times do |r|
-        src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-        pos = cur_ptr[r]
-        p = dst + pos
-        if has_nulls && valid.not_nil!.null?(src_r)
-          p[0] = 0_u8
-          cur_ptr[r] = pos + 1_u64 if update_cursors
-        else
-          p[0] = 1_u8
-          p[1] = vals.valid?(src_r) ? 1_u8 : 0_u8
-          cur_ptr[r] = pos + 2_u64 if update_cursors
-        end
-      end
-    end
-
-    private def scatter_decimal128(
-      col : Decimal128Array,
-      row_count : Int32,
-      sel_ptr : Pointer(UInt32),
-      dst : Pointer(UInt8),
-      cur_ptr : Pointer(UInt64),
-      update_cursors : Bool,
-    ) : Nil
-      vals = col.values_ptr
-      valid = col.validity
-      has_nulls = !valid.nil? && valid.null_count > 0
-      row_count.times do |r|
-        src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-        pos = cur_ptr[r]
-        p = dst + pos
-        if has_nulls && valid.not_nil!.null?(src_r)
-          p[0] = 0_u8
-          cur_ptr[r] = pos + 1_u64 if update_cursors
-        else
-          p[0] = 1_u8
-          v = vals[src_r]
-          Intrinsics.memcpy((p + 1).as(Void*), pointerof(v).as(Void*), 16_u64, false)
-          cur_ptr[r] = pos + 17_u64 if update_cursors
-        end
-      end
-    end
-
-    private def scatter_interval(
-      col : IntervalArray,
-      row_count : Int32,
-      sel_ptr : Pointer(UInt32),
-      dst : Pointer(UInt8),
-      cur_ptr : Pointer(UInt64),
-      update_cursors : Bool,
-    ) : Nil
-      bw = col.byte_width
-      bw_u64 = bw.to_u64
-      step = 1_u64 + bw_u64
-      src_base = col.values.data_ptr
-      valid = col.validity
-      has_nulls = !valid.nil? && valid.null_count > 0
-      row_count.times do |r|
-        src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-        pos = cur_ptr[r]
-        p = dst + pos
-        if has_nulls && valid.not_nil!.null?(src_r)
-          p[0] = 0_u8
-          cur_ptr[r] = pos + 1_u64 if update_cursors
-        else
-          p[0] = 1_u8
-          Intrinsics.memcpy((p + 1).as(Void*), (src_base + src_r.to_i64 * bw).as(Void*), bw_u64, false)
+          yield p + 1, r
           cur_ptr[r] = pos + step if update_cursors
         end
+        return
+      end
+      row_count.times do |r|
+        row = sel_ptr.null? ? r : sel_ptr[r].to_i32
+        pos = cur_ptr[r]
+        p = dst + pos
+        if validity && validity.null?(row)
+          p[0] = null_tag
+          cur_ptr[r] = pos + 1_u64 if update_cursors
+        else
+          p[0] = 1_u8
+          yield p + 1, row
+          cur_ptr[r] = pos + step if update_cursors
+        end
+      end
+    end
+
+    # Copies the `width` stored bytes of every row.
+    private def scatter_fixed_bytes(
+      vals : Pointer(UInt8),
+      width : Int32,
+      validity : ValidityBitmap?,
+      row_count : Int32,
+      sel_ptr : Pointer(UInt32),
+      dst : Pointer(UInt8),
+      cur_ptr : Pointer(UInt64),
+      update_cursors : Bool,
+    ) : Nil
+      scatter_fixed(validity, width, row_count, sel_ptr, dst, cur_ptr, 0x00_u8, update_cursors) do |p, row|
+        p.copy_from(vals + row.to_i64 * width, width)
       end
     end
 
@@ -1320,6 +1311,8 @@ module Arrow
           cur_ptr[r] = pos + (5 + slen).to_u64 if update_cursors
         end
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     private def scatter_dictionary(
@@ -1380,6 +1373,8 @@ module Arrow
           end
         end
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     @[AlwaysInline]
@@ -1393,52 +1388,33 @@ module Arrow
       if col.is_a?(ConstantArray)
         return write_single_cell(p, col.value, 0)
       end
-      if col.is_a?(NullColumnArray) || col.null?(row)
+      if null_cell?(col, row)
         p[0] = 0_u8
         return 1_u64
       end
       if col.is_a?(DictionaryArray)
         return write_single_cell(p, col.values, col.key_at(row))
       end
+      if col.is_a?(RunEndEncodedArray)
+        return write_single_cell(p, col.values, col.physical_index(row))
+      end
 
       p[0] = 1_u8
+      {% begin %}
       case col
-      when Int8Array
-        write_unaligned(p + 1, col.raw_value(row))
-        2_u64
-      when Int16Array
-        write_unaligned(p + 1, col.raw_value(row))
-        3_u64
-      when Int32Array
-        write_unaligned(p + 1, col.raw_value(row))
-        5_u64
-      when Int64Array
-        write_unaligned(p + 1, col.raw_value(row))
-        9_u64
-      when UInt8Array
-        p[1] = col.raw_value(row)
-        2_u64
-      when UInt16Array
-        write_unaligned(p + 1, col.raw_value(row))
-        3_u64
-      when UInt32Array
-        write_unaligned(p + 1, col.raw_value(row))
-        5_u64
-      when UInt64Array
-        write_unaligned(p + 1, col.raw_value(row))
-        9_u64
-      when Float32Array
-        write_unaligned(p + 1, canonical_f32_bits(col.raw_value(row)))
-        5_u64
-      when Float64Array
-        write_unaligned(p + 1, canonical_f64_bits(col.raw_value(row)))
-        9_u64
+      {% for name in %w(Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float16 Float32 Float64 Decimal128 Int256) %}
+        when {{ name.id }}Array
+          value = col.raw_value(row)
+          put_value(p + 1, value)
+          1_u64 + sizeof(typeof(value))
+      {% end %}
       when BooleanArray
         p[1] = col.raw_value(row) ? 1_u8 : 0_u8
         2_u64
-      when Decimal128Array
-        write_unaligned(p + 1, col.raw_value(row))
-        17_u64
+      when FixedSizeBinaryArray
+        bytes = col.raw_bytes(row)
+        bytes.copy_to(p + 1, bytes.size)
+        1_u64 + bytes.size
       when IntervalArray
         bw = col.byte_width
         Intrinsics.memcpy((p + 1).as(Void*), (col.values.data_ptr + row.to_i64 * bw).as(Void*), bw.to_u64, false)
@@ -1453,9 +1429,105 @@ module Arrow
         write_unaligned(p + 1, bytes.size.to_u32)
         Intrinsics.memcpy((p + 5).as(Void*), bytes.to_unsafe.as(Void*), bytes.size.to_u64, false) if bytes.size > 0
         (5 + bytes.size).to_u64
+      when ListArray, ListViewArray, MapArray
+        write_list_cell(p, *elements_of(col, row))
+      when FixedSizeListArray
+        values, from, to = elements_of(col, row)
+        (write_cells(p + 1, values, from, to) - p).to_u64
+      when UnionArray
+        member, index = col.locate(row)
+        p[1] = col.type_id(row).to_u8!
+        2_u64 + write_single_cell(p + 2, member, index)
+      when StructArray
+        q = p + 1
+        col.children.each { |c| q += write_single_cell(q, c, row) }
+        (q - p).to_u64
       else
         raise UnsupportedError.new("RowEncoder does not support #{col.class}")
       end
+      {% end %}
+    ensure
+      Arrow.keep_alive(col)
+    end
+
+    # Writes the `UInt32` element count after the tag at `p`, then every element cell.
+    private def write_list_cell(p : Pointer(UInt8), values : ColumnArray, from : Int32, to : Int32) : UInt64
+      write_unaligned(p + 1, (to - from).to_u32)
+      (write_cells(p + 5, values, from, to) - p).to_u64
+    end
+
+    # Writes the cells of the rows *from*...*to* and returns the position after them.
+    @[AlwaysInline]
+    private def write_cells(q : Pointer(UInt8), values : ColumnArray, from : Int32, to : Int32) : Pointer(UInt8)
+      # Setting up a loop pays off from the second element on.
+      return q + write_single_cell(q, values, from) if to - from == 1
+      write_many_cells(q, values, from, to)
+    end
+
+    private def write_many_cells(q : Pointer(UInt8), values : ColumnArray, from : Int32, to : Int32) : Pointer(UInt8)
+      {% begin %}
+      case values
+      {% for name in %w(Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float16 Float32 Float64 Decimal128 Int256) %}
+        when {{ name.id }}Array
+          items = values.values_ptr
+          each_cell(q, nulls_of(values), from, to, 0_u8) do |p, row|
+            put_value(p, items[row])
+            sizeof(typeof(items.value))
+          end
+      {% end %}
+      when BooleanArray
+        bits = values.values
+        each_cell(q, nulls_of(values), from, to, 0_u8) do |p, row|
+          p[0] = bits.valid?(row) ? 1_u8 : 0_u8
+          1
+        end
+      when Utf8ViewArray, BinaryViewArray
+        each_cell(q, nulls_of(values), from, to, 0_u8) do |p, row|
+          bytes = values.raw_bytes(row)
+          write_unaligned(p, bytes.size.to_u32)
+          (p + 4).copy_from(bytes.to_unsafe, bytes.size)
+          4_i64 + bytes.size
+        end
+      else
+        while from < to
+          q += write_single_cell(q, values, from)
+          from &+= 1
+        end
+        q
+      end
+      {% end %}
+    ensure
+      Arrow.keep_alive(values)
+    end
+
+    # Writes a tag for each of the rows *from*...*to* from *q* on, preceded by *marker* if
+    # there is one. Yields where the value of a row goes for the bytes written there.
+    @[AlwaysInline]
+    private def each_cell(
+      q : Pointer(UInt8),
+      validity : ValidityBitmap?,
+      from : Int32,
+      to : Int32,
+      null_tag : UInt8,
+      marker : UInt8? = nil,
+      & : Pointer(UInt8), Int32 -> Int
+    ) : Pointer(UInt8)
+      while from < to
+        if marker
+          q[0] = marker
+          q += 1
+        end
+        if validity && validity.null?(from)
+          q[0] = null_tag
+          q += 1
+        else
+          q[0] = 1_u8
+          size = yield q + 1, from
+          q += 1 + size
+        end
+        from &+= 1
+      end
+      q
     end
 
     # ------------------------------------------------------------------
@@ -1477,7 +1549,7 @@ module Arrow
         return {0_u64, true}
       when Int8Array, UInt8Array, BooleanArray
         return {measure_fixed_width(col.validity, 1_u64, row_count, sel_ptr, row_lens), false}
-      when Int16Array, UInt16Array
+      when Int16Array, UInt16Array, Float16Array
         return {measure_fixed_width(col.validity, 2_u64, row_count, sel_ptr, row_lens), false}
       when Int32Array, UInt32Array, Float32Array
         return {measure_fixed_width(col.validity, 4_u64, row_count, sel_ptr, row_lens), false}
@@ -1485,7 +1557,9 @@ module Arrow
         return {measure_fixed_width(col.validity, 8_u64, row_count, sel_ptr, row_lens), false}
       when Decimal128Array
         return {measure_fixed_width(col.validity, 16_u64, row_count, sel_ptr, row_lens), false}
-      when IntervalArray
+      when Int256Array
+        return {measure_fixed_width(col.validity, 32_u64, row_count, sel_ptr, row_lens), false}
+      when IntervalArray, FixedSizeBinaryArray
         return {measure_fixed_width(col.validity, col.byte_width.to_u64, row_count, sel_ptr, row_lens), false}
       when Utf8ViewArray
         has_z = measure_sortable_views_column(col, row_count, sel_ptr, row_lens)
@@ -1493,6 +1567,9 @@ module Arrow
       when BinaryViewArray
         has_z = measure_sortable_views_column(col, row_count, sel_ptr, row_lens)
         return {0_u64, has_z}
+      when ListArray, ListViewArray, FixedSizeListArray, StructArray, MapArray, UnionArray
+        row_count.times { |r| row_lens[r] += measure_sortable_single_cell(col, sel_ptr.null? ? r : sel_ptr[r].to_i32) }
+        return {0_u64, true}
       else
         raise UnsupportedError.new("RowEncoder.encode_sortable does not support #{col.class}")
       end
@@ -1532,7 +1609,7 @@ module Arrow
       bptrs = buf_ptrs ? buf_ptrs.to_unsafe : Pointer(Pointer(UInt8)).null
       valid = col.validity
       has_nulls = !valid.nil? && valid.null_count > 0
-      total_zeros = 0
+      total_zeros = 0_i64
 
       if !has_nulls && sel_ptr.null?
         row_count.times do |r|
@@ -1541,7 +1618,7 @@ module Arrow
           src = slen <= StringView::INLINE_MAX_LEN ? (vp.as(Pointer(UInt8)) + 4) : (bptrs[vp.value.buffer_index] + vp.value.buffer_offset)
           zeros = count_zero_bytes(src, slen)
           total_zeros += zeros
-          row_lens[r] += (3 + slen + zeros).to_u64
+          row_lens[r] += 3_u64 + slen + zeros
         end
       elsif has_nulls && sel_ptr.null?
         vbm = valid.not_nil!
@@ -1557,7 +1634,7 @@ module Arrow
             src = slen <= StringView::INLINE_MAX_LEN ? (vp.as(Pointer(UInt8)) + 4) : (bptrs[vp.value.buffer_index] + vp.value.buffer_offset)
             zeros = count_zero_bytes(src, slen)
             total_zeros += zeros
-            row_lens[r] += (3 + slen + zeros).to_u64
+            row_lens[r] += 3_u64 + slen + zeros
           end
         end
       else
@@ -1571,11 +1648,13 @@ module Arrow
             src = slen <= StringView::INLINE_MAX_LEN ? (vp.as(Pointer(UInt8)) + 4) : (bptrs[vp.value.buffer_index] + vp.value.buffer_offset)
             zeros = count_zero_bytes(src, slen)
             total_zeros += zeros
-            row_lens[r] += (3 + slen + zeros).to_u64
+            row_lens[r] += 3_u64 + slen + zeros
           end
         end
       end
       total_zeros > 0
+    ensure
+      Arrow.keep_alive(col)
     end
 
     private def measure_sortable_dictionary_column(
@@ -1610,7 +1689,7 @@ module Arrow
               slen = vp.value.length
               src = slen <= StringView::INLINE_MAX_LEN ? (vp.as(Pointer(UInt8)) + 4) : (bptrs[vp.value.buffer_index] + vp.value.buffer_offset)
               zeros = count_zero_bytes(src, slen)
-              row_lens[r] += (3 + slen + zeros).to_u64
+              row_lens[r] += 3_u64 + slen + zeros
             end
           end
         end
@@ -1628,13 +1707,15 @@ module Arrow
           end
         end
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     private def measure_sortable_single_cell(col : ColumnArray, row : Int32) : UInt64
       if col.is_a?(ConstantArray)
         return measure_sortable_single_cell(col.value, 0)
       end
-      if col.is_a?(NullColumnArray) || col.null?(row)
+      if null_cell?(col, row)
         return 1_u64
       end
       if col.is_a?(DictionaryArray)
@@ -1644,22 +1725,77 @@ module Arrow
         end
         return measure_sortable_single_cell(col.values, k)
       end
+      if col.is_a?(RunEndEncodedArray)
+        return measure_sortable_single_cell(col.values, col.physical_index(row))
+      end
       case col
       when Int8Array, UInt8Array, BooleanArray   then 2_u64
-      when Int16Array, UInt16Array               then 3_u64
+      when Int16Array, UInt16Array, Float16Array then 3_u64
       when Int32Array, UInt32Array, Float32Array then 5_u64
       when Int64Array, UInt64Array, Float64Array then 9_u64
       when Decimal128Array                       then 17_u64
+      when Int256Array                           then 33_u64
       when IntervalArray                         then 1_u64 + col.byte_width.to_u64
+      when FixedSizeBinaryArray                  then 1_u64 + col.byte_width.to_u64
       when Utf8ViewArray
         b = col.raw_bytes(row)
-        (3 + b.size + count_zero_bytes(b.to_unsafe, b.size)).to_u64
+        3_u64 + b.size + count_zero_bytes(b.to_unsafe, b.size)
       when BinaryViewArray
         b = col.raw_bytes(row)
-        (3 + b.size + count_zero_bytes(b.to_unsafe, b.size)).to_u64
+        3_u64 + b.size + count_zero_bytes(b.to_unsafe, b.size)
+      when ListArray, ListViewArray, MapArray
+        values, from, to = elements_of(col, row)
+        2_u64 + (to - from) + measure_sortable_cells(values, from, to)
+      when FixedSizeListArray
+        values, from, to = elements_of(col, row)
+        1_u64 + measure_sortable_cells(values, from, to)
+      when UnionArray
+        member, index = col.locate(row)
+        2_u64 + measure_sortable_single_cell(member, index)
+      when StructArray
+        total = 1_u64
+        col.children.each { |c| total += measure_sortable_single_cell(c, row) }
+        total
       else
         raise UnsupportedError.new("RowEncoder.encode_sortable does not support #{col.class}")
       end
+    ensure
+      Arrow.keep_alive(col)
+    end
+
+    # The bytes that the cells of the rows *from*...*to* take together.
+    @[AlwaysInline]
+    private def measure_sortable_cells(values : ColumnArray, from : Int32, to : Int32) : UInt64
+      return measure_sortable_single_cell(values, from) if to - from == 1
+      measure_sortable_many_cells(values, from, to)
+    end
+
+    private def measure_sortable_many_cells(values : ColumnArray, from : Int32, to : Int32) : UInt64
+      if width = value_width(values)
+        return fixed_cells(values, from, to, width)
+      end
+      total = 0_u64
+      case values
+      when Utf8ViewArray, BinaryViewArray
+        validity = nulls_of(values)
+        while from < to
+          if validity && validity.null?(from)
+            total += 1
+          else
+            bytes = values.raw_bytes(from)
+            total += 3_u64 + bytes.size + count_zero_bytes(bytes.to_unsafe, bytes.size)
+          end
+          from &+= 1
+        end
+      else
+        while from < to
+          total += measure_sortable_single_cell(values, from)
+          from &+= 1
+        end
+      end
+      total
+    ensure
+      Arrow.keep_alive(values)
     end
 
     private def scatter_sortable_column(
@@ -1676,6 +1812,7 @@ module Arrow
       null_tag = nulls_first ? 0x00_u8 : 0xFF_u8
       inv = descending ? 0xFF_u8 : 0x00_u8
 
+      {% begin %}
       case col
       when ConstantArray
         return if row_count == 0
@@ -1697,242 +1834,23 @@ module Arrow
         end
       when DictionaryArray
         scatter_sortable_dictionary(col, row_count, sel_ptr, dst, cur_ptr, descending, nulls_first, update_cursors)
-      when Int8Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            p[1] = (vals[src_r].to_u8! ^ 0x80_u8) ^ inv
-            cur_ptr[r] = pos + 2_u64 if update_cursors
+      {% for name in %w(Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float16 Float32 Float64 Decimal128 Int256) %}
+        when {{ name.id }}Array
+          items = col.values_ptr
+          scatter_fixed(col.validity, sizeof(typeof(items.value)), row_count, sel_ptr, dst, cur_ptr, null_tag, update_cursors) do |p, row|
+            put_ordered(p, items[row], inv)
           end
-        end
-      when Int16Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            write_be_u16_ptr(p + 1, vals[src_r].to_u16! ^ 0x8000_u16, inv)
-            cur_ptr[r] = pos + 3_u64 if update_cursors
-          end
-        end
-      when Int32Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            write_be_u32_ptr(p + 1, vals[src_r].to_u32! ^ 0x8000_0000_u32, inv)
-            cur_ptr[r] = pos + 5_u64 if update_cursors
-          end
-        end
-      when Int64Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        if !has_nulls && sel_ptr.null?
-          inv64 = descending ? UInt64::MAX : 0_u64
-          row_count.times do |r|
-            pos = cur_ptr[r]
-            p = dst + pos
-            p[0] = 0x01_u8
-            v = (vals[r].to_u64! ^ 0x8000_0000_0000_0000_u64) ^ inv64
-            write_be_u64_fast(p + 1, v)
-            cur_ptr[r] = pos + 9_u64 if update_cursors
-          end
-        else
-          row_count.times do |r|
-            src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-            pos = cur_ptr[r]
-            p = dst + pos
-            if has_nulls && valid.not_nil!.null?(src_r)
-              p[0] = null_tag
-              cur_ptr[r] = pos + 1_u64 if update_cursors
-            else
-              p[0] = 0x01_u8
-              write_be_u64_ptr(p + 1, vals[src_r].to_u64! ^ 0x8000_0000_0000_0000_u64, inv)
-              cur_ptr[r] = pos + 9_u64 if update_cursors
-            end
-          end
-        end
-      when UInt8Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            p[1] = vals[src_r] ^ inv
-            cur_ptr[r] = pos + 2_u64 if update_cursors
-          end
-        end
-      when UInt16Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            write_be_u16_ptr(p + 1, vals[src_r], inv)
-            cur_ptr[r] = pos + 3_u64 if update_cursors
-          end
-        end
-      when UInt32Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            write_be_u32_ptr(p + 1, vals[src_r], inv)
-            cur_ptr[r] = pos + 5_u64 if update_cursors
-          end
-        end
-      when UInt64Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            write_be_u64_ptr(p + 1, vals[src_r], inv)
-            cur_ptr[r] = pos + 9_u64 if update_cursors
-          end
-        end
-      when Float32Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            bits = canonical_f32_bits(vals[src_r])
-            ordered = (bits & 0x8000_0000_u32) != 0_u32 ? ~bits : (bits ^ 0x8000_0000_u32)
-            write_be_u32_ptr(p + 1, ordered, inv)
-            cur_ptr[r] = pos + 5_u64 if update_cursors
-          end
-        end
-      when Float64Array
-        vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        inv64 = descending ? UInt64::MAX : 0_u64
-        if !has_nulls && sel_ptr.null?
-          row_count.times do |r|
-            pos = cur_ptr[r]
-            p = dst + pos
-            p[0] = 0x01_u8
-            bits = canonical_f64_bits(vals[r])
-            mask = (bits.to_i64! >> 63).to_u64! | 0x8000_0000_0000_0000_u64
-            write_be_u64_fast(p + 1, (bits ^ mask) ^ inv64)
-            cur_ptr[r] = pos + 9_u64 if update_cursors
-          end
-        else
-          row_count.times do |r|
-            src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-            pos = cur_ptr[r]
-            p = dst + pos
-            if has_nulls && valid.not_nil!.null?(src_r)
-              p[0] = null_tag
-              cur_ptr[r] = pos + 1_u64 if update_cursors
-            else
-              p[0] = 0x01_u8
-              bits = canonical_f64_bits(vals[src_r])
-              mask = (bits.to_i64! >> 63).to_u64! | 0x8000_0000_0000_0000_u64
-              write_be_u64_fast(p + 1, (bits ^ mask) ^ inv64)
-              cur_ptr[r] = pos + 9_u64 if update_cursors
-            end
-          end
-        end
+      {% end %}
       when BooleanArray
         vals = col.values
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            p[1] = (vals.valid?(src_r) ? 0x01_u8 : 0x00_u8) ^ inv
-            cur_ptr[r] = pos + 2_u64 if update_cursors
-          end
+        scatter_fixed(col.validity, 1, row_count, sel_ptr, dst, cur_ptr, null_tag, update_cursors) do |p, row|
+          p[0] = (vals.valid?(row) ? 0x01_u8 : 0x00_u8) ^ inv
         end
-      when Decimal128Array
+      when FixedSizeBinaryArray
+        width = col.byte_width
         vals = col.values_ptr
-        valid = col.validity
-        has_nulls = !valid.nil? && valid.null_count > 0
-        row_count.times do |r|
-          src_r = sel_ptr.null? ? r : sel_ptr[r].to_i32
-          pos = cur_ptr[r]
-          p = dst + pos
-          if has_nulls && valid.not_nil!.null?(src_r)
-            p[0] = null_tag
-            cur_ptr[r] = pos + 1_u64 if update_cursors
-          else
-            p[0] = 0x01_u8
-            u = vals[src_r].to_u128!
-            hi = ((u >> 64).to_u64!) ^ 0x8000_0000_0000_0000_u64
-            lo = (u & 0xFFFF_FFFF_FFFF_FFFF_u128).to_u64!
-            write_be_u64_ptr(p + 1, hi, inv)
-            write_be_u64_ptr(p + 9, lo, inv)
-            cur_ptr[r] = pos + 17_u64 if update_cursors
-          end
+        scatter_fixed(col.validity, width, row_count, sel_ptr, dst, cur_ptr, null_tag, update_cursors) do |p, row|
+          copy_inverted(p, vals + row.to_i64 * width, width, inv)
         end
       when IntervalArray
         scatter_sortable_interval(col, row_count, sel_ptr, dst, cur_ptr, null_tag, inv, update_cursors)
@@ -1940,9 +1858,18 @@ module Arrow
         scatter_sortable_views(col, row_count, sel_ptr, dst, cur_ptr, null_tag, inv, update_cursors, has_zeros)
       when BinaryViewArray
         scatter_sortable_views(col, row_count, sel_ptr, dst, cur_ptr, null_tag, inv, update_cursors, has_zeros)
+      when ListArray, ListViewArray, FixedSizeListArray, StructArray, MapArray, UnionArray
+        row_count.times do |r|
+          pos = cur_ptr[r]
+          written = write_sortable_single_cell(dst + pos, col, sel_ptr.null? ? r : sel_ptr[r].to_i32, descending, nulls_first)
+          cur_ptr[r] = pos + written if update_cursors
+        end
       else
         raise UnsupportedError.new("RowEncoder.encode_sortable does not support #{col.class}")
       end
+      {% end %}
+    ensure
+      Arrow.keep_alive(col)
     end
 
     private def scatter_sortable_interval(
@@ -2009,6 +1936,8 @@ module Arrow
           end
         end
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     private def scatter_sortable_views(
@@ -2088,6 +2017,8 @@ module Arrow
           cur_ptr[r] = pos + 1_u64 + written.to_u64 if update_cursors
         end
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     private def scatter_sortable_dictionary(
@@ -2146,6 +2077,8 @@ module Arrow
           end
         end
       end
+    ensure
+      Arrow.keep_alive(col)
     end
 
     # Recursive single-cell sortable writer (intentionally NOT @[AlwaysInline]).
@@ -2159,62 +2092,35 @@ module Arrow
       if col.is_a?(ConstantArray)
         return write_sortable_single_cell(p, col.value, 0, descending, nulls_first)
       end
-      if col.is_a?(NullColumnArray) || col.null?(row)
+      if null_cell?(col, row)
         p[0] = nulls_first ? 0x00_u8 : 0xFF_u8
         return 1_u64
       end
       if col.is_a?(DictionaryArray)
         return write_sortable_single_cell(p, col.values, col.key_at(row), descending, nulls_first)
       end
+      if col.is_a?(RunEndEncodedArray)
+        return write_sortable_single_cell(p, col.values, col.physical_index(row), descending, nulls_first)
+      end
 
       p[0] = 0x01_u8
       inv = descending ? 0xFF_u8 : 0x00_u8
 
+      {% begin %}
       case col
-      when Int8Array
-        p[1] = (col.raw_value(row).to_u8! ^ 0x80_u8) ^ inv
-        2_u64
-      when Int16Array
-        write_be_u16_ptr(p + 1, col.raw_value(row).to_u16! ^ 0x8000_u16, inv)
-        3_u64
-      when Int32Array
-        write_be_u32_ptr(p + 1, col.raw_value(row).to_u32! ^ 0x8000_0000_u32, inv)
-        5_u64
-      when Int64Array
-        write_be_u64_ptr(p + 1, col.raw_value(row).to_u64! ^ 0x8000_0000_0000_0000_u64, inv)
-        9_u64
-      when UInt8Array
-        p[1] = col.raw_value(row) ^ inv
-        2_u64
-      when UInt16Array
-        write_be_u16_ptr(p + 1, col.raw_value(row), inv)
-        3_u64
-      when UInt32Array
-        write_be_u32_ptr(p + 1, col.raw_value(row), inv)
-        5_u64
-      when UInt64Array
-        write_be_u64_ptr(p + 1, col.raw_value(row), inv)
-        9_u64
-      when Float32Array
-        bits = canonical_f32_bits(col.raw_value(row))
-        ordered = (bits & 0x8000_0000_u32) != 0_u32 ? ~bits : (bits ^ 0x8000_0000_u32)
-        write_be_u32_ptr(p + 1, ordered, inv)
-        5_u64
-      when Float64Array
-        bits = canonical_f64_bits(col.raw_value(row))
-        ordered = (bits & 0x8000_0000_0000_0000_u64) != 0_u64 ? ~bits : (bits ^ 0x8000_0000_0000_0000_u64)
-        write_be_u64_ptr(p + 1, ordered, inv)
-        9_u64
+      {% for name in %w(Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float16 Float32 Float64 Decimal128 Int256) %}
+        when {{ name.id }}Array
+          value = col.raw_value(row)
+          put_ordered(p + 1, value, inv)
+          1_u64 + sizeof(typeof(value))
+      {% end %}
       when BooleanArray
         p[1] = (col.raw_value(row) ? 0x01_u8 : 0x00_u8) ^ inv
         2_u64
-      when Decimal128Array
-        u = col.raw_value(row).to_u128!
-        hi = ((u >> 64).to_u64!) ^ 0x8000_0000_0000_0000_u64
-        lo = (u & 0xFFFF_FFFF_FFFF_FFFF_u128).to_u64!
-        write_be_u64_ptr(p + 1, hi, inv)
-        write_be_u64_ptr(p + 9, lo, inv)
-        17_u64
+      when FixedSizeBinaryArray
+        bytes = col.raw_bytes(row)
+        copy_inverted(p + 1, bytes.to_unsafe, bytes.size, inv)
+        1_u64 + bytes.size
       when IntervalArray
         case col.unit
         when .year_month?
@@ -2240,8 +2146,172 @@ module Arrow
       when BinaryViewArray
         bytes = col.raw_bytes(row)
         1_u64 + write_sortable_bytes_direct(p + 1, bytes.to_unsafe, bytes.size, inv).to_u64
+      when ListArray, ListViewArray, MapArray
+        write_sortable_list_cell(p, *elements_of(col, row), descending, nulls_first)
+      when FixedSizeListArray
+        values, from, to = elements_of(col, row)
+        (write_sortable_cells(p + 1, values, from, to, descending, nulls_first) - p).to_u64
+      when UnionArray
+        member, index = col.locate(row)
+        p[1] = col.type_id(row).to_u8! ^ inv
+        2_u64 + write_sortable_single_cell(p + 2, member, index, descending, nulls_first)
+      when StructArray
+        q = p + 1
+        col.children.each { |c| q += write_sortable_single_cell(q, c, row, descending, nulls_first) }
+        (q - p).to_u64
       else
         raise UnsupportedError.new("RowEncoder.encode_sortable does not support #{col.class}")
+      end
+      {% end %}
+    ensure
+      Arrow.keep_alive(col)
+    end
+
+    # Writes each element behind a `0x01` marker and ends with `0x00`, so a list
+    # sorts after its own prefixes (markers are inverted when `descending`).
+    private def write_sortable_list_cell(
+      p : Pointer(UInt8),
+      values : ColumnArray,
+      from : Int32,
+      to : Int32,
+      descending : Bool,
+      nulls_first : Bool,
+    ) : UInt64
+      inv = descending ? 0xFF_u8 : 0x00_u8
+      q = write_sortable_cells(p + 1, values, from, to, descending, nulls_first, 0x01_u8 ^ inv)
+      q[0] = inv
+      (q + 1 - p).to_u64
+    end
+
+    # Writes the cells of the rows *from*...*to*, each after *marker* if there is one, and
+    # returns the position after them.
+    @[AlwaysInline]
+    private def write_sortable_cells(
+      q : Pointer(UInt8),
+      values : ColumnArray,
+      from : Int32,
+      to : Int32,
+      descending : Bool,
+      nulls_first : Bool,
+      marker : UInt8? = nil,
+    ) : Pointer(UInt8)
+      if to - from == 1
+        if marker
+          q[0] = marker
+          q += 1
+        end
+        return q + write_sortable_single_cell(q, values, from, descending, nulls_first)
+      end
+      write_many_sortable_cells(q, values, from, to, descending, nulls_first, marker)
+    end
+
+    private def write_many_sortable_cells(
+      q : Pointer(UInt8),
+      values : ColumnArray,
+      from : Int32,
+      to : Int32,
+      descending : Bool,
+      nulls_first : Bool,
+      marker : UInt8?,
+    ) : Pointer(UInt8)
+      inv = descending ? 0xFF_u8 : 0x00_u8
+      null_tag = nulls_first ? 0x00_u8 : 0xFF_u8
+      {% begin %}
+      case values
+      {% for name in %w(Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float16 Float32 Float64 Decimal128 Int256) %}
+        when {{ name.id }}Array
+          items = values.values_ptr
+          each_cell(q, nulls_of(values), from, to, null_tag, marker) do |p, row|
+            put_ordered(p, items[row], inv)
+            sizeof(typeof(items.value))
+          end
+      {% end %}
+      when BooleanArray
+        bits = values.values
+        each_cell(q, nulls_of(values), from, to, null_tag, marker) do |p, row|
+          p[0] = (bits.valid?(row) ? 1_u8 : 0_u8) ^ inv
+          1
+        end
+      when Utf8ViewArray, BinaryViewArray
+        each_cell(q, nulls_of(values), from, to, null_tag, marker) do |p, row|
+          bytes = values.raw_bytes(row)
+          write_sortable_bytes_direct(p, bytes.to_unsafe, bytes.size, inv)
+        end
+      else
+        while from < to
+          if marker
+            q[0] = marker
+            q += 1
+          end
+          q += write_sortable_single_cell(q, values, from, descending, nulls_first)
+          from &+= 1
+        end
+        q
+      end
+      {% end %}
+    ensure
+      Arrow.keep_alive(values)
+    end
+
+    # Writes `value` as bytes that order like it, inverted by `inv`.
+    @[AlwaysInline]
+    private def put_ordered(p : Pointer(UInt8), value : T, inv : UInt8) : Nil forall T
+      {% if T == Int8 %}
+        p[0] = (value.to_u8! ^ 0x80_u8) ^ inv
+      {% elsif T == UInt8 %}
+        p[0] = value ^ inv
+      {% elsif T == Int16 %}
+        write_be_u16_ptr(p, value.to_u16! ^ 0x8000_u16, inv)
+      {% elsif T == UInt16 %}
+        write_be_u16_ptr(p, value, inv)
+      {% elsif T == Int32 %}
+        write_be_u32_ptr(p, value.to_u32! ^ 0x8000_0000_u32, inv)
+      {% elsif T == UInt32 %}
+        write_be_u32_ptr(p, value, inv)
+      {% elsif T == Int64 %}
+        write_be_u64_ptr(p, value.to_u64! ^ 0x8000_0000_0000_0000_u64, inv)
+      {% elsif T == UInt64 %}
+        write_be_u64_ptr(p, value, inv)
+      {% elsif T == Float16 %}
+        write_be_u16_ptr(p, ordered_f16_bits(value), inv)
+      {% elsif T == Float32 %}
+        bits = canonical_f32_bits(value)
+        write_be_u32_ptr(p, bits ^ ((bits.to_i32! >> 31).to_u32! | 0x8000_0000_u32), inv)
+      {% elsif T == Float64 %}
+        bits = canonical_f64_bits(value)
+        write_be_u64_ptr(p, bits ^ ((bits.to_i64! >> 63).to_u64! | 0x8000_0000_0000_0000_u64), inv)
+      {% elsif T == Int128 %}
+        bits = value.to_u128!
+        write_be_u64_ptr(p, (bits >> 64).to_u64! ^ 0x8000_0000_0000_0000_u64, inv)
+        write_be_u64_ptr(p + 8, bits.to_u64!, inv)
+      {% elsif T == Int256 %}
+        write_sortable_int256(p, value, inv)
+      {% else %}
+        {% raise "RowEncoder cannot order #{T}" %}
+      {% end %}
+    end
+
+    # Bits of `v` that order like its value as an unsigned integer, NaN last.
+    @[AlwaysInline]
+    private def ordered_f16_bits(v : Float16) : UInt16
+      bits = canonical_f16_bits(v)
+      (bits & 0x8000_u16) != 0_u16 ? ~bits : (bits ^ 0x8000_u16)
+    end
+
+    @[AlwaysInline]
+    private def write_sortable_int256(p : Pointer(UInt8), v : Int256, inv : UInt8) : Nil
+      write_be_u64_ptr(p, (v.hi >> 64).to_u64! ^ 0x8000_0000_0000_0000_u64, inv)
+      write_be_u64_ptr(p + 8, v.hi.to_u64!, inv)
+      write_be_u64_ptr(p + 16, (v.lo >> 64).to_u64!, inv)
+      write_be_u64_ptr(p + 24, v.lo.to_u64!, inv)
+    end
+
+    @[AlwaysInline]
+    private def copy_inverted(dst : Pointer(UInt8), src : Pointer(UInt8), len : Int32, inv : UInt8) : Nil
+      if inv == 0x00_u8
+        dst.copy_from(src, len)
+      else
+        len.times { |i| dst[i] = ~src[i] }
       end
     end
 
@@ -2350,595 +2420,6 @@ module Arrow
         dst[out_pos] = 0xFF_u8
         dst[out_pos + 1] = 0xFF_u8
         out_pos + 2
-      end
-    end
-
-    # ------------------------------------------------------------------
-    # Decoding
-    # ------------------------------------------------------------------
-    private def decode_with_cursors(
-      data_ptr : Pointer(UInt8),
-      cursors : AlignedBuffer,
-      row_count : Int32,
-      data_types : Array(DataType),
-      pool : MemoryPool,
-    ) : Array(ColumnArray)
-      cur_ptr = cursors.as_ptr(UInt64)
-      out_cols = Array(ColumnArray).new(data_types.size)
-      begin
-        data_types.each do |dt|
-          out_cols << decode_column(data_ptr, cur_ptr, row_count, dt, pool, update_cursors: true)
-        end
-        out_cols
-      rescue ex
-        out_cols.each(&.release)
-        raise ex
-      ensure
-        cursors.release
-      end
-    end
-
-    private def decode_column(
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      dt : DataType,
-      pool : MemoryPool,
-      update_cursors : Bool = true,
-    ) : ColumnArray forall O
-      case dt.kind
-      when .int8?  then decode_primitive(Int8, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .int16? then decode_primitive(Int16, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .int32?, .date32?
-        decode_primitive(Int32, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .int64?, .timestamp?, .duration?
-        decode_primitive(Int64, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .uint8?   then decode_primitive(UInt8, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .uint16?  then decode_primitive(UInt16, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .uint32?  then decode_primitive(UInt32, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .uint64?  then decode_primitive(UInt64, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .float32? then decode_float(Float32, UInt32, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .float64? then decode_float(Float64, UInt64, data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .boolean? then decode_boolean(data_ptr, cur_ptr, row_count, pool, update_cursors)
-      when .utf8_view?
-        decode_utf8_view(data_ptr, cur_ptr, row_count, pool, update_cursors)
-      when .binary_view?
-        decode_binary_view(data_ptr, cur_ptr, row_count, pool, update_cursors)
-      when .decimal128?
-        decode_decimal128(data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .interval?
-        decode_interval(data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .dictionary?
-        decode_dictionary(data_ptr, cur_ptr, row_count, dt, pool, update_cursors)
-      when .null?
-        {% if O == UInt64 %}
-          if update_cursors
-            row_count.times { |r| cur_ptr[r] += 1_u64 }
-          end
-        {% end %}
-        NullColumnArray.new(row_count)
-      else
-        raise UnsupportedError.new("RowEncoder.decode does not support #{dt}")
-      end
-    end
-
-    private def decode_primitive(
-      type : T.class,
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      dt : DataType,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : PrimitiveArray(T) forall T, O
-      out_buf = AlignedBuffer.allocate(row_count.to_i64 * sizeof(T), pool: pool, zero: false)
-      valid_buf : AlignedBuffer? = nil
-      valid : ValidityBitmap? = nil
-      begin
-        out_ptr = out_buf.as_ptr(T)
-        valid_words = Pointer(UInt64).null
-        full_words = row_count >> 6
-        rem = row_count & 63
-        has_nulls = false
-
-        full_words.times do |w|
-          base = w << 6
-          nw = 0_u64
-          64.times do |bit|
-            r = base + bit
-            pos = cur_ptr[r].to_u64
-            tag = data_ptr[pos]
-            pos += 1_u64
-            if tag == 0_u8
-              out_ptr[r] = T.zero
-            else
-              val = uninitialized T
-              Intrinsics.memcpy(pointerof(val).as(Void*), (data_ptr + pos).as(Void*), sizeof(T).to_u64, false)
-              out_ptr[r] = val
-              pos += sizeof(T).to_u64
-              nw |= (1_u64 << bit)
-            end
-            {% if O == UInt64 %}
-              cur_ptr[r] = pos if update_cursors
-            {% end %}
-          end
-          if nw != UInt64::MAX
-            unless has_nulls
-              words_cnt = ValidityBitmap.words_for_bits(row_count)
-              valid_buf = AlignedBuffer.allocate(words_cnt.to_i64 * 8_i64, pool: pool, zero: true)
-              valid_words = valid_buf.not_nil!.as_ptr(UInt64)
-              AlignedLibC.memset(valid_words.as(Void*), 0xFF, (w.to_i64 * 8_i64).to_u64) if w > 0
-              has_nulls = true
-            end
-            valid_words[w] = nw
-          elsif has_nulls
-            valid_words[w] = UInt64::MAX
-          end
-        end
-
-        if rem > 0
-          base = full_words << 6
-          nw = 0_u64
-          rem.times do |bit|
-            r = base + bit
-            pos = cur_ptr[r].to_u64
-            tag = data_ptr[pos]
-            pos += 1_u64
-            if tag == 0_u8
-              out_ptr[r] = T.zero
-            else
-              val = uninitialized T
-              Intrinsics.memcpy(pointerof(val).as(Void*), (data_ptr + pos).as(Void*), sizeof(T).to_u64, false)
-              out_ptr[r] = val
-              pos += sizeof(T).to_u64
-              nw |= (1_u64 << bit)
-            end
-            {% if O == UInt64 %}
-              cur_ptr[r] = pos if update_cursors
-            {% end %}
-          end
-          tail_mask = (1_u64 << rem) - 1_u64
-          if nw != tail_mask
-            unless has_nulls
-              words_cnt = ValidityBitmap.words_for_bits(row_count)
-              valid_buf = AlignedBuffer.allocate(words_cnt.to_i64 * 8_i64, pool: pool, zero: true)
-              valid_words = valid_buf.not_nil!.as_ptr(UInt64)
-              AlignedLibC.memset(valid_words.as(Void*), 0xFF, (full_words.to_i64 * 8_i64).to_u64) if full_words > 0
-              has_nulls = true
-            end
-            valid_words[full_words] = nw
-          elsif has_nulls
-            valid_words[full_words] = nw
-          end
-        end
-
-        if has_nulls
-          vb = valid_buf.not_nil!
-          valid_buf = nil
-          valid = ValidityBitmap.new(vb, 0, row_count)
-        end
-        PrimitiveArray(T).new(out_buf, row_count, valid, dt)
-      rescue ex
-        valid.try(&.release)
-        valid_buf.try(&.release)
-        out_buf.release
-        raise ex
-      end
-    end
-
-    private def decode_float(
-      type : F.class,
-      bits_type : U.class,
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      dt : DataType,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : PrimitiveArray(F) forall F, U, O
-      out_buf = AlignedBuffer.allocate(row_count.to_i64 * sizeof(F), pool: pool, zero: false)
-      valid_buf : AlignedBuffer? = nil
-      valid : ValidityBitmap? = nil
-      begin
-        out_ptr = out_buf.as_ptr(F)
-        valid_words = Pointer(UInt64).null
-        full_words = row_count >> 6
-        rem = row_count & 63
-        has_nulls = false
-
-        full_words.times do |w|
-          base = w << 6
-          nw = 0_u64
-          64.times do |bit|
-            r = base + bit
-            pos = cur_ptr[r].to_u64
-            tag = data_ptr[pos]
-            pos += 1_u64
-            if tag == 0_u8
-              out_ptr[r] = F.zero
-            else
-              bits = uninitialized U
-              Intrinsics.memcpy(pointerof(bits).as(Void*), (data_ptr + pos).as(Void*), sizeof(U).to_u64, false)
-              out_ptr[r] = bits.unsafe_as(F)
-              pos += sizeof(U).to_u64
-              nw |= (1_u64 << bit)
-            end
-            {% if O == UInt64 %}
-              cur_ptr[r] = pos if update_cursors
-            {% end %}
-          end
-          if nw != UInt64::MAX
-            unless has_nulls
-              words_cnt = ValidityBitmap.words_for_bits(row_count)
-              valid_buf = AlignedBuffer.allocate(words_cnt.to_i64 * 8_i64, pool: pool, zero: true)
-              valid_words = valid_buf.not_nil!.as_ptr(UInt64)
-              AlignedLibC.memset(valid_words.as(Void*), 0xFF, (w.to_i64 * 8_i64).to_u64) if w > 0
-              has_nulls = true
-            end
-            valid_words[w] = nw
-          elsif has_nulls
-            valid_words[w] = UInt64::MAX
-          end
-        end
-
-        if rem > 0
-          base = full_words << 6
-          nw = 0_u64
-          rem.times do |bit|
-            r = base + bit
-            pos = cur_ptr[r].to_u64
-            tag = data_ptr[pos]
-            pos += 1_u64
-            if tag == 0_u8
-              out_ptr[r] = F.zero
-            else
-              bits = uninitialized U
-              Intrinsics.memcpy(pointerof(bits).as(Void*), (data_ptr + pos).as(Void*), sizeof(U).to_u64, false)
-              out_ptr[r] = bits.unsafe_as(F)
-              pos += sizeof(U).to_u64
-              nw |= (1_u64 << bit)
-            end
-            {% if O == UInt64 %}
-              cur_ptr[r] = pos if update_cursors
-            {% end %}
-          end
-          tail_mask = (1_u64 << rem) - 1_u64
-          if nw != tail_mask
-            unless has_nulls
-              words_cnt = ValidityBitmap.words_for_bits(row_count)
-              valid_buf = AlignedBuffer.allocate(words_cnt.to_i64 * 8_i64, pool: pool, zero: true)
-              valid_words = valid_buf.not_nil!.as_ptr(UInt64)
-              AlignedLibC.memset(valid_words.as(Void*), 0xFF, (full_words.to_i64 * 8_i64).to_u64) if full_words > 0
-              has_nulls = true
-            end
-            valid_words[full_words] = nw
-          elsif has_nulls
-            valid_words[full_words] = nw
-          end
-        end
-
-        if has_nulls
-          vb = valid_buf.not_nil!
-          valid_buf = nil
-          valid = ValidityBitmap.new(vb, 0, row_count)
-        end
-        PrimitiveArray(F).new(out_buf, row_count, valid, dt)
-      rescue ex
-        valid.try(&.release)
-        valid_buf.try(&.release)
-        out_buf.release
-        raise ex
-      end
-    end
-
-    private def decode_boolean(
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : BooleanArray forall O
-      words = ValidityBitmap.words_for_bits(row_count)
-      val_buf = AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: true)
-      vb : ValidityBitmapBuilder? = nil
-      valid : ValidityBitmap? = nil
-      begin
-        vb = ValidityBitmapBuilder.new(row_count, pool: pool)
-        val_ptr = val_buf.data_ptr
-
-        row_count.times do |r|
-          pos = cur_ptr[r].to_u64
-          tag = data_ptr[pos]
-          pos += 1_u64
-          if tag == 0_u8
-            vb.append(false)
-          else
-            v = data_ptr[pos]
-            pos += 1_u64
-            val_ptr[r >> 3] |= (1_u8 << (r & 7)) if v != 0_u8
-            vb.append(true)
-          end
-          {% if O == UInt64 %}
-            cur_ptr[r] = pos if update_cursors
-          {% end %}
-        end
-
-        valid = vb.finish
-        BooleanArray.new(ValidityBitmap.new(val_buf, 0, row_count), valid, row_count)
-      rescue ex
-        valid.try(&.release)
-        vb.try(&.release)
-        val_buf.release
-        raise ex
-      end
-    end
-
-    private def decode_utf8_view(
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : Utf8ViewArray forall O
-      builder = Utf8ViewArrayBuilder.new(row_count, pool: pool)
-      begin
-        row_count.times do |r|
-          pos = cur_ptr[r].to_u64
-          tag = data_ptr[pos]
-          pos += 1_u64
-          if tag == 0_u8
-            builder.append_null
-          else
-            len_u32 = 0_u32
-            Intrinsics.memcpy(pointerof(len_u32).as(Void*), (data_ptr + pos).as(Void*), 4_u64, false)
-            len = len_u32.to_i32
-            pos += 4_u64
-            builder.append_bytes(Bytes.new(data_ptr + pos, len))
-            pos += len.to_u64
-          end
-          {% if O == UInt64 %}
-            cur_ptr[r] = pos if update_cursors
-          {% end %}
-        end
-        builder.finish
-      rescue ex
-        builder.release
-        raise ex
-      end
-    end
-
-    private def decode_binary_view(
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : BinaryViewArray forall O
-      builder = BinaryViewArrayBuilder.new(row_count, pool: pool)
-      begin
-        row_count.times do |r|
-          pos = cur_ptr[r].to_u64
-          tag = data_ptr[pos]
-          pos += 1_u64
-          if tag == 0_u8
-            builder.append_null
-          else
-            len_u32 = 0_u32
-            Intrinsics.memcpy(pointerof(len_u32).as(Void*), (data_ptr + pos).as(Void*), 4_u64, false)
-            len = len_u32.to_i32
-            pos += 4_u64
-            builder.append_bytes(Bytes.new(data_ptr + pos, len))
-            pos += len.to_u64
-          end
-          {% if O == UInt64 %}
-            cur_ptr[r] = pos if update_cursors
-          {% end %}
-        end
-        builder.finish
-      rescue ex
-        builder.release
-        raise ex
-      end
-    end
-
-    private def decode_decimal128(
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      dt : DataType,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : Decimal128Array forall O
-      out_buf = AlignedBuffer.allocate(row_count.to_i64 * Decimal128Array::BYTE_WIDTH, pool: pool, zero: false)
-      vb : ValidityBitmapBuilder? = nil
-      valid : ValidityBitmap? = nil
-      begin
-        vb = ValidityBitmapBuilder.new(row_count, pool: pool)
-        out_ptr = out_buf.as_ptr(Int128)
-        row_count.times do |r|
-          pos = cur_ptr[r].to_u64
-          tag = data_ptr[pos]
-          pos += 1_u64
-          if tag == 0_u8
-            out_ptr[r] = 0_i128
-            vb.append(false)
-          else
-            val = 0_i128
-            Intrinsics.memcpy(pointerof(val).as(Void*), (data_ptr + pos).as(Void*), 16_u64, false)
-            out_ptr[r] = val
-            pos += 16_u64
-            vb.append(true)
-          end
-          {% if O == UInt64 %}
-            cur_ptr[r] = pos if update_cursors
-          {% end %}
-        end
-        valid = vb.finish
-        Decimal128Array.new(out_buf, row_count, valid, dt)
-      rescue ex
-        valid.try(&.release)
-        vb.try(&.release)
-        out_buf.release
-        raise ex
-      end
-    end
-
-    private def decode_interval(
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      dt : DataType,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : IntervalArray forall O
-      bw = dt.primitive_byte_width.not_nil!
-      out_buf = AlignedBuffer.allocate(row_count.to_i64 * bw, pool: pool, zero: false)
-      vb : ValidityBitmapBuilder? = nil
-      valid : ValidityBitmap? = nil
-      begin
-        vb = ValidityBitmapBuilder.new(row_count, pool: pool)
-        dst = out_buf.data_ptr
-        row_count.times do |r|
-          pos = cur_ptr[r].to_u64
-          tag = data_ptr[pos]
-          pos += 1_u64
-          if tag == 0_u8
-            AlignedLibC.memset((dst + r.to_i64 * bw).as(Void*), 0, bw.to_u64)
-            vb.append(false)
-          else
-            Intrinsics.memcpy((dst + r.to_i64 * bw).as(Void*), (data_ptr + pos).as(Void*), bw.to_u64, false)
-            pos += bw.to_u64
-            vb.append(true)
-          end
-          {% if O == UInt64 %}
-            cur_ptr[r] = pos if update_cursors
-          {% end %}
-        end
-        valid = vb.finish
-        IntervalArray.new(out_buf, row_count, valid, dt)
-      rescue ex
-        valid.try(&.release)
-        vb.try(&.release)
-        out_buf.release
-        raise ex
-      end
-    end
-
-    private def decode_dictionary(
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      dt : DataType,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : DictionaryArray forall O
-      val_dt = dt.dict_value_type
-      norm_dt = if dt.dict_index_type.kind.int32?
-                  dt
-                else
-                  DataType.new(TypeKind::Dictionary, child_types: [DataType.int32, val_dt], keys_sorted: dt.keys_sorted?)
-                end
-
-      if val_dt.kind.utf8_view?
-        return decode_dictionary_views(Utf8ViewArrayBuilder, data_ptr, cur_ptr, row_count, norm_dt, pool, update_cursors)
-      elsif val_dt.kind.binary_view?
-        return decode_dictionary_views(BinaryViewArrayBuilder, data_ptr, cur_ptr, row_count, norm_dt, pool, update_cursors)
-      end
-
-      raw_values = decode_column(data_ptr, cur_ptr, row_count, val_dt, pool, update_cursors)
-      keys_buf : AlignedBuffer? = nil
-      valid_bm : ValidityBitmap? = nil
-      keys_arr : Int32Array? = nil
-      begin
-        keys_buf = AlignedBuffer.allocate(row_count.to_i64 * sizeof(Int32), pool: pool, zero: false)
-        keys_ptr = keys_buf.as_ptr(Int32)
-        if rv_valid = raw_values.validity
-          row_count.times { |r| keys_ptr[r] = rv_valid.valid?(r) ? r.to_i32 : 0_i32 }
-          valid_bm = rv_valid.retain
-        else
-          row_count.times { |r| keys_ptr[r] = r.to_i32 }
-        end
-        kb = keys_buf.not_nil!
-        keys_buf = nil
-        keys_arr = Int32Array.new(kb, row_count, valid_bm)
-        valid_bm = nil
-        DictionaryArray.new(keys_arr, raw_values, nil, norm_dt)
-      rescue ex
-        keys_arr.try(&.release)
-        valid_bm.try(&.release)
-        keys_buf.try(&.release)
-        raw_values.release
-        raise ex
-      end
-    end
-
-    private def decode_dictionary_views(
-      builder_type : B.class,
-      data_ptr : Pointer(UInt8),
-      cur_ptr : Pointer(O),
-      row_count : Int32,
-      norm_dt : DataType,
-      pool : MemoryPool,
-      update_cursors : Bool,
-    ) : DictionaryArray forall B, O
-      keys_buf : AlignedBuffer? = AlignedBuffer.allocate(row_count.to_i64 * sizeof(Int32), pool: pool, zero: false)
-      vb : ValidityBitmapBuilder? = nil
-      dict_builder : B? = nil
-      valid_bm : ValidityBitmap? = nil
-      keys_arr : Int32Array? = nil
-      dict_values : ColumnArray? = nil
-      begin
-        vb = ValidityBitmapBuilder.new(row_count, pool: pool)
-        dict_builder = B.new(Math.min(row_count, 256), pool: pool)
-        keys_ptr = keys_buf.not_nil!.as_ptr(Int32)
-        dict_map = Hash(Bytes, Int32).new
-        next_id = 0_i32
-
-        row_count.times do |r|
-          pos = cur_ptr[r].to_u64
-          tag = data_ptr[pos]
-          pos += 1_u64
-          if tag == 0_u8
-            keys_ptr[r] = 0_i32
-            vb.append(false)
-          else
-            len_u32 = 0_u32
-            Intrinsics.memcpy(pointerof(len_u32).as(Void*), (data_ptr + pos).as(Void*), 4_u64, false)
-            len = len_u32.to_i32
-            pos += 4_u64
-            bytes = Bytes.new(data_ptr + pos, len)
-            pos += len.to_u64
-            if existing = dict_map[bytes]?
-              keys_ptr[r] = existing
-            else
-              id = next_id
-              next_id += 1
-              dict_map[bytes] = id
-              dict_builder.append_bytes(bytes)
-              keys_ptr[r] = id
-            end
-            vb.append(true)
-          end
-          {% if O == UInt64 %}
-            cur_ptr[r] = pos if update_cursors
-          {% end %}
-        end
-
-        valid_bm = vb.finish
-        kb = keys_buf.not_nil!
-        keys_buf = nil
-        keys_arr = Int32Array.new(kb, row_count, valid_bm)
-        valid_bm = nil
-        dict_values = dict_builder.finish
-        DictionaryArray.new(keys_arr, dict_values, nil, norm_dt)
-      rescue ex
-        dict_values.try(&.release)
-        keys_arr.try(&.release)
-        valid_bm.try(&.release)
-        keys_buf.try(&.release)
-        vb.try(&.release)
-        dict_builder.try(&.release)
-        raise ex
       end
     end
   end
